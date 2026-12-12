@@ -50,7 +50,15 @@ With no `TURSO_DATABASE_URL`, everything uses the local SQLite file in `.data/`.
   - Admin → History lists any day or date range, with search.
   - Each order page has a timeline of what happened and who did it (staff changes and Stripe payments, expiries and refunds).
   - Admin → **Reports** (admins only) shows revenue, orders, average order, items sold, top items, busiest hours, weekdays, dine-in vs takeaway and payment methods.
-  - **Orders CSV** and **Items CSV** (admins only) export any range for spreadsheets: amounts in dollars, Melbourne times, escaped against formula injection. Each export is logged in Activity.
+  - **Orders CSV** and **Items CSV** (admins only) export any range for spreadsheets: amounts in dollars, Melbourne times, escaped against formula injection, including any discount and what it was for. Each export is recorded in the audit log.
+- **Rewards** (Admin → Rewards, admins only, off until switched on). Customers with an account earn points on what they actually pay (default 1 point per $1, set there), plus optional welcome points, and spend them in the cart on rewards you list there. A reward is either a free menu item (it must be in the order) or dollars off.
+  - Points are a ledger (`points_ledger`); the balance is its sum, so it can't drift. Earning, spending, giving back and taking back each happen at most once per order (unique index), however often a webhook or page retries.
+  - A database trigger refuses any spend that would take a balance below zero, inside the same atomic batch as the order, so two orders racing for the same points can't both win.
+  - Points are earned once an order is paid. A cancelled or refunded order gives back the points it spent and takes back the points it earned. Staff and admin accounts don't earn or spend.
+  - Admin → **Customers** lists accounts with orders, spend and points; each customer's page shows their points history and lets an admin add or remove points with a reason (audited; can't go below zero).
+- **Offers & codes** (Admin → Offers & codes, admins only). Percent or dollars off, with optional minimum spend, start and end dates, a total use limit and once-per-customer (needs an account). Codes are checked on the server at checkout; the use limit is a database `CHECK` and once-per-customer a unique index, so neither can be beaten by a rush. A cancelled or refunded order gives its code use back.
+  - One offer per order: a code or a reward. Card payments go to Stripe as the full item list plus a one-off coupon for exactly the discount, and Stripe's total is checked against the order's before it's marked paid. If a reward or code covers the whole order, it goes straight to the kitchen marked "covered by reward".
+  - The cart previews discounts from `/api/quote` (rate-limited); points come from `/api/me/rewards`, so the menu page itself stays cacheable.
 - **Tables.** Admin → Tables adds, renames and deactivates tables, regenerates a table's QR (old printouts stop working) and prints A4 QR cards.
 - **Newsletter.** Sign-ups come from the website footer, checkout, account page or admin. Every address is double opt-in. Admin → Newsletter writes and sends campaigns in batches through Resend; a stalled send can be resumed without double-sending. Every email carries a one-click unsubscribe link and `List-Unsubscribe` headers, and the subscriber list exports to CSV.
 - **Roles.** `admin` (everything), `staff` (board, orders, menu availability), `customer`. Admin → Team creates staff accounts and changes roles.
@@ -62,7 +70,7 @@ With no `TURSO_DATABASE_URL`, everything uses the local SQLite file in `.data/`.
 - Prices are always recalculated on the server; the cart in the browser is only a convenience. Stripe payments are confirmed by signed webhook (deduplicated) and checked against the order total before an order is marked paid.
 - Uploads are size-limited and checked by their actual bytes, not the file name. Throttles on checkout, sign-up, newsletter and password reset.
 - Admin pages, account pages and API responses are `no-store`; menus are cached at the edge for 20 seconds.
-- Every admin change is written to Admin → Activity.
+- Every admin change is written to the audit log (`audit_log`). It powers each order's timeline; there's no separate page for it.
 
 ## Deploy on Vercel
 

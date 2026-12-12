@@ -275,6 +275,24 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 									<input type="hidden" name="payment" value={counterOnly ? 'counter' : 'stripe'} />
 								)}
 
+								<div class="deal stack" data-deals>
+									<label class="field" data-rewards hidden>
+										<span>Use a reward <small class="num" data-points></small></span>
+										<select name="reward" data-reward>
+											<option value="">No reward this time</option>
+										</select>
+									</label>
+									<div class="field">
+										<span id="promo-code-label">Promo code</span>
+										<div class="deal__code">
+											<input aria-labelledby="promo-code-label" name="code" data-code maxlength="24" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Have a code?" />
+											<button type="button" class="btn btn--sm btn--ghost" data-code-apply>Apply</button>
+										</div>
+									</div>
+									<p class="small deal__msg" data-deal-msg role="status" hidden></p>
+									<p class="small muted" data-join hidden></p>
+								</div>
+
 								<label class="check small">
 									<input type="checkbox" name="newsletter" />
 									Email me new dishes and specials now and then.
@@ -284,6 +302,10 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 
 						<footer class="cart__foot">
 							<p class="notice notice--error" data-cart-error role="alert" hidden />
+							<div class="spread small cart__discount" data-discount-row hidden>
+								<span data-discount-label>Discount</span>
+								<span class="num" data-discount-amount></span>
+							</div>
 							<div class="spread cart__total">
 								<span>Total</span>
 								<span class="num" data-cart-sum>{formatMoney(0)}</span>
@@ -789,6 +811,39 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 		padding: 14px 20px max(18px, env(safe-area-inset-bottom));
 		border-top: 1px solid var(--line);
 		background: var(--paper-2);
+	}
+
+	.deal {
+		--gap: 10px;
+		padding-top: 14px;
+		border-top: 1px solid var(--line);
+	}
+
+	.deal__code {
+		display: flex;
+		gap: 8px;
+	}
+
+	.deal__code input {
+		flex: 1;
+		min-width: 0;
+		text-transform: uppercase;
+	}
+
+	.deal__code input::placeholder {
+		text-transform: none;
+	}
+
+	.deal__msg[data-kind='ok'] {
+		color: var(--ok, inherit);
+	}
+
+	.deal__msg[data-kind='error'] {
+		color: var(--danger, #b3261e);
+	}
+
+	.cart__discount {
+		color: var(--muted);
 	}
 
 	.cart__total {

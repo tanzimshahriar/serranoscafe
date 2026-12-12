@@ -3,14 +3,14 @@ import { auth, forwardCookies, isAdmin, isStaff, type SessionUser } from './lib/
 import { claimDeviceOrders } from './lib/device';
 
 /** Routes that need to know who is signed in. Everything else (the menu, order pages) never reads a session, so it can be cached. */
-const SESSION_ROUTES = /^\/(admin|account|orders|login|signup|forgot|reset|checkout|api\/me)(\/|$)/;
+const SESSION_ROUTES = /^\/(admin|account|orders|login|signup|forgot|reset|checkout|api\/me|api\/quote)(\/|$)/;
 /** Where a signed-in customer lands (after sign-in or sign-up): claim this browser's guest orders. */
 const CLAIM_ROUTES = /^\/(account|orders)\/?$/;
 /**
  * Inside /admin, these are for admins only. Staff get the order board, orders and sold-out toggles.
- * Reports (revenue) and order exports (customer contact details in bulk) are admin-only too.
+ * Reports (revenue), customers, rewards, offers and order exports (contact details in bulk) are admin-only too.
  */
-const ADMIN_ONLY = /^\/admin\/(tables|website|newsletter|team|settings|activity|reports|orders\/export)(\/|\.|$)/;
+const ADMIN_ONLY = /^\/admin\/(tables|website|newsletter|team|settings|reports|customers|rewards|offers|orders\/export)(\/|\.|$)/;
 
 const SECURITY_HEADERS: Record<string, string> = {
 	'x-content-type-options': 'nosniff',

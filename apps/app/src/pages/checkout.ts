@@ -10,6 +10,7 @@ import { stripeConfigured } from '../lib/stripe';
 import { throttle } from '../lib/throttle';
 import { ensureDevice } from '../lib/device';
 import { EMAIL_RE, requestSubscription } from '../lib/newsletter';
+import { discountRefusal, quoteDiscount } from '../lib/rewards';
 
 const Cart = z
 	.array(z.object({ id: z.uuid(), qty: z.number().int().min(1).max(MAX_QTY), note: z.string().max(140).optional() }))
@@ -39,6 +40,9 @@ const Body = z.object({
 	notes: z.string().trim().max(500).optional(),
 	payment: z.enum(['stripe', 'counter']),
 	newsletter: z.literal('on').optional(),
+	/** A promo code, or a reward to spend points on. One or the other; checked again here. */
+	code: z.string().trim().max(40).optional(),
+	reward: z.union([z.uuid(), z.literal('')]).optional(),
 	cart: z.string().max(20_000),
 });
 
@@ -82,32 +86,54 @@ export const POST: APIRoute = async ({ request, clientAddress, locals, cookies }
 	}
 	if (!dineIn && !input.phone) return json({ error: 'Add a mobile number so we can reach you about your pickup.' }, 400);
 
+	const priced = await priceCart(cart);
+	if (!priced.ok) return json({ error: priced.error, unavailable: priced.unavailable }, 409);
+
+	const quote = await quoteDiscount({
+		code: input.code,
+		rewardId: input.reward || null,
+		lines: priced.lines,
+		subtotalCents: priced.subtotalCents,
+		user: locals.user,
+	});
+	if (!quote.ok) return json({ error: quote.error, discount: true }, 409);
+	const totalCents = priced.subtotalCents - (quote.discount?.cents ?? 0);
+
 	// Card first: pickup and picked tables pay up front, and only a scanned QR code (proof the
 	// customer is at the table) may choose the counter. If card payment isn't available, the order
 	// is still taken and paid at the counter: a lost sale is worse than an unpaid ticket staff can see.
 	const wantsCard = qrTable ? input.payment === 'stripe' : true;
-	const payment = wantsCard && stripeConfigured() ? 'stripe' : 'counter';
+	// Nothing left to pay (a reward or code covered it all): straight to the kitchen, already settled.
+	const covered = totalCents === 0;
+	const payment = covered ? 'reward' : wantsCard && stripeConfigured() ? 'stripe' : 'counter';
 
-	const priced = await priceCart(cart);
-	if (!priced.ok) return json({ error: priced.error, unavailable: priced.unavailable }, 409);
-
-	const order = await createOrder({
-		type: input.type,
-		// 'table' = scanned the QR code; a picked table counts as an online order.
-		source: qrTable ? 'table' : 'online',
-		paymentMethod: payment,
-		table: table && { id: table.id, label: table.label },
-		customerName: input.name,
-		customerPhone: input.phone,
-		customerEmail: input.email,
-		notes: input.notes,
-		// Signed in: the order is the account's from the start (from the session, never the form).
-		userId: locals.user?.id ?? null,
-		// Guest or not: remembered on this browser, so it can be found again after closing the tab.
-		deviceHash: await ensureDevice(cookies),
-		lines: priced.lines,
-		subtotalCents: priced.subtotalCents,
-	});
+	let order;
+	try {
+		order = await createOrder({
+			type: input.type,
+			// 'table' = scanned the QR code; a picked table counts as an online order.
+			source: qrTable ? 'table' : 'online',
+			paymentMethod: payment,
+			table: table && { id: table.id, label: table.label },
+			customerName: input.name,
+			customerPhone: input.phone,
+			customerEmail: input.email,
+			notes: input.notes,
+			// Signed in: the order is the account's from the start (from the session, never the form).
+			userId: locals.user?.id ?? null,
+			// Guest or not: remembered on this browser, so it can be found again after closing the tab.
+			deviceHash: await ensureDevice(cookies),
+			lines: priced.lines,
+			subtotalCents: priced.subtotalCents,
+			discount: quote.discount,
+			paid: covered,
+		});
+	} catch (err) {
+		// Lost a race for the last code use or the same points: the database refused, nothing was taken.
+		const refused = discountRefusal(err);
+		if (refused) return json({ error: refused, discount: true }, 409);
+		throw err;
+	}
 
 	if (input.newsletter && input.email) {
 		await requestSubscription({ email: input.email, name: input.name, source: 'checkout', userId: locals.user?.id }).catch((err) =>
@@ -116,7 +142,7 @@ export const POST: APIRoute = async ({ request, clientAddress, locals, cookies }
 	}
 
 	const summary = { id: order.id, number: order.number };
-	if (payment === 'counter') {
+	if (payment !== 'stripe') {
 		await sendOrderConfirmation(order);
 		return json({ redirect: orderUrl(order.id), order: summary });
 	}

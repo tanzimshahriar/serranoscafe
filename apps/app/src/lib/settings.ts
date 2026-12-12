@@ -21,14 +21,25 @@ export interface WebsiteSettings {
 	lastDeployError?: string;
 }
 
+export interface LoyaltySettings {
+	/** Off = no points are earned or spent, and rewards are hidden. Points already earned are kept. */
+	enabled: boolean;
+	/** Points per whole dollar paid (after discounts). */
+	pointsPerDollar: number;
+	/** Points a new customer account starts with. */
+	signupBonus: number;
+}
+
 interface SettingsMap {
 	ordering: OrderingSettings;
 	website: WebsiteSettings;
+	loyalty: LoyaltySettings;
 }
 
 const defaults: SettingsMap = {
 	ordering: { enabled: true, pickupEnabled: true, tableEnabled: true, pickupMinutes: 20, pausedMessage: '' },
 	website: {},
+	loyalty: { enabled: false, pointsPerDollar: 1, signupBonus: 0 },
 };
 
 export async function getSetting<K extends keyof SettingsMap>(key: K): Promise<SettingsMap[K]> {

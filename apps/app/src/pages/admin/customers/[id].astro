@@ -1,0 +1,169 @@
+---
+/** One customer: their orders, their points history, and a manual points adjustment (audited). */
+import { and, desc, eq } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { orders, user as users } from '@serranos/db/schema';
+import { formatMoney } from '@serranos/db/money';
+import { getDb } from '../../../lib/db';
+import { afterPost, fail, int, ok, readFlash, str, type Flash } from '../../../lib/http';
+import { audit } from '../../../lib/audit';
+import { adjustPoints, pointsBalance, pointsHistory, REASON_LABEL } from '../../../lib/rewards';
+import { STATUS_LABEL } from '../../../lib/orders';
+import { shortDay, when } from '../../../lib/time';
+
+const admin = Astro.locals.user!;
+const id = Astro.params.id ?? '';
+const db = getDb();
+const [customer] = /^[\w-]{1,64}$/.test(id) ? await db.select().from(users).where(and(eq(users.id, id), eq(users.role, 'customer'))) : [];
+if (!customer) return new Response('Customer not found', { status: 404 });
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const amount = int(fd, 'points', 1, 100_000, 0);
+	const sign = str(fd, 'direction', 6) === 'remove' ? -1 : 1;
+	const note = str(fd, 'note', 140);
+	if (!amount) flash = fail('Enter how many points, from 1 to 100,000.');
+	else if (!note) flash = fail('Add a short reason, so the history makes sense later.');
+	else {
+		const done = await adjustPoints(customer.id, sign * amount, note, admin.id);
+		if (!done.ok) flash = fail(done.error);
+		else {
+			await audit(admin, 'points.adjust', 'user', customer.id, { delta: sign * amount, note, email: customer.email });
+			flash = ok(`${sign > 0 ? 'Added' : 'Removed'} ${amount} points.`);
+		}
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const [balance, history, recent] = await Promise.all([
+	pointsBalance(customer.id),
+	pointsHistory(customer.id, 50),
+	db.select().from(orders).where(eq(orders.userId, customer.id)).orderBy(desc(orders.createdAt)).limit(30),
+]);
+const paid = recent.filter((o) => o.paymentStatus === 'paid');
+---
+
+<Admin title={customer.name} eyebrow={`Customer · joined ${shortDay(customer.createdAt)}`} flash={flash}>
+	<a slot="actions" class="btn btn--sm btn--ghost" href="/admin/customers">All customers</a>
+
+	<div class="cu" id="customer" data-region>
+		<div class="stack">
+			<section class="card stack">
+				<p class="label">Contact</p>
+				<p><a class="link" href={`mailto:${customer.email}`}>{customer.email}</a></p>
+				<dl class="stats">
+					<div><dt class="label">Points</dt><dd class="num">{balance.toLocaleString('en-AU')}</dd></div>
+					<div><dt class="label">Paid orders</dt><dd class="num">{paid.length}{recent.length === 30 ? '+' : ''}</dd></div>
+					<div><dt class="label">Spent</dt><dd class="num">{formatMoney(paid.reduce((n, o) => n + o.totalCents, 0))}</dd></div>
+				</dl>
+			</section>
+
+			<form method="post" data-enhance class="card stack">
+				<h2>Adjust points</h2>
+				<p class="small muted">For goodwill or fixing a mistake. It shows in their history with your reason, and can’t take them below zero.</p>
+				<div class="adj">
+					<label class="field">
+						<span>Add or remove</span>
+						<select name="direction"><option value="add">Add</option><option value="remove">Remove</option></select>
+					</label>
+					<label class="field"><span>Points</span><input type="number" name="points" min="1" max="100000" required /></label>
+				</div>
+				<label class="field"><span>Reason</span><input name="note" required maxlength="140" placeholder="Sorry for the wait on Saturday" /></label>
+				<button class="btn btn--sm" type="submit"><Icon name="check" /> Save</button>
+			</form>
+		</div>
+
+		<div class="stack">
+			<section class="card stack">
+				<h2>Orders</h2>
+				{
+					recent.length === 0 ? (
+						<p class="muted">No orders on this account yet.</p>
+					) : (
+						<table class="data">
+							<tbody>
+								{recent.map((o) => (
+									<tr>
+										<td><a class="link num" href={`/admin/orders/${o.id}`}>#{o.number}</a></td>
+										<td class="small num nowrap">{when(o.createdAt)}</td>
+										<td class="small">{o.discountLabel ?? ''}</td>
+										<td><span class="pill pill--line">{STATUS_LABEL[o.status]}</span></td>
+										<td class="right num">{formatMoney(o.totalCents)}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					)
+				}
+			</section>
+
+			<section class="card stack">
+				<h2>Points history</h2>
+				{
+					history.length === 0 ? (
+						<p class="muted">No points yet.</p>
+					) : (
+						<table class="data">
+							<tbody>
+								{history.map((h) => (
+									<tr>
+										<td class="small num nowrap">{when(h.createdAt)}</td>
+										<td>
+											{REASON_LABEL[h.reason]}
+											{h.orderId && h.orderNumber !== null && <> · <a class="link" href={`/admin/orders/${h.orderId}`}>order #{h.orderNumber}</a></>}
+											{h.note && <div class="small muted">{h.note}</div>}
+										</td>
+										<td class:list={['right', 'num', h.delta < 0 && 'neg']}>{h.delta > 0 ? `+${h.delta}` : h.delta}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					)
+				}
+			</section>
+		</div>
+	</div>
+</Admin>
+
+<style>
+	.cu {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+		gap: 20px;
+		align-items: start;
+	}
+
+	.stats {
+		display: grid;
+		grid-template-columns: repeat(3, 1fr);
+		gap: 12px;
+	}
+
+	.stats dd {
+		margin: 4px 0 0;
+		font-size: 1.4rem;
+	}
+
+	.adj {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 12px;
+	}
+
+	.nowrap {
+		white-space: nowrap;
+	}
+
+	.neg {
+		color: var(--muted);
+	}
+
+	@media (max-width: 900px) {
+		.cu {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

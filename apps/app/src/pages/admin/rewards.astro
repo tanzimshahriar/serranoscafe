@@ -1,0 +1,282 @@
+---
+/**
+ * The rewards programme: customers with an account earn points on what they pay, and spend them
+ * on the rewards listed here. Points are kept in a ledger (src/lib/rewards.ts); this page only
+ * sets the rules and the catalogue.
+ */
+import { asc, eq, sql } from 'drizzle-orm';
+import Admin from '../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { menuItems, pointsLedger, rewards, user as users } from '@serranos/db/schema';
+import { formatCents, formatMoney, parseDollars } from '@serranos/db/money';
+import { getDb } from '../../lib/db';
+import { afterPost, bool, fail, int, ok, readFlash, str, type Flash } from '../../lib/http';
+import { audit } from '../../lib/audit';
+import { getSetting, setSetting } from '../../lib/settings';
+
+const user = Astro.locals.user!;
+const db = getDb();
+let flash: Flash | null = readFlash(Astro.url);
+
+/** Reads a reward from the form, or explains what's wrong with it. */
+async function readReward(fd: FormData) {
+	const name = str(fd, 'name', 60);
+	const description = str(fd, 'description', 140) || null;
+	const pointsCost = int(fd, 'pointsCost', 1, 100_000, 0);
+	const kind = str(fd, 'kind', 10) === 'item' ? 'item' : 'amount';
+	if (!name) return { error: 'Give the reward a name, like “Free coffee”.' };
+	if (!pointsCost) return { error: 'Set how many points it costs (1 to 100,000).' };
+	if (kind === 'item') {
+		const menuItemId = str(fd, 'menuItemId', 40);
+		const [item] = menuItemId ? await db.select({ id: menuItems.id }).from(menuItems).where(eq(menuItems.id, menuItemId)) : [];
+		if (!item) return { error: 'Pick the menu item it gives away.' };
+		return { value: { name, description, pointsCost, kind, menuItemId: item.id, amountCents: null } as const };
+	}
+	const amountCents = parseDollars(str(fd, 'amount', 10));
+	if (!amountCents) return { error: 'Set how many dollars it takes off, like 5.' };
+	return { value: { name, description, pointsCost, kind, amountCents, menuItemId: null } as const };
+}
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+	const id = str(fd, 'id', 40);
+
+	if (intent === 'settings') {
+		const next = await setSetting('loyalty', {
+			enabled: bool(fd, 'enabled'),
+			pointsPerDollar: int(fd, 'pointsPerDollar', 1, 100, 1),
+			signupBonus: int(fd, 'signupBonus', 0, 10_000, 0),
+		});
+		await audit(user, 'settings.loyalty', 'settings', 'loyalty', next);
+		flash = ok(next.enabled ? 'Rewards are on. Customers earn points from their next paid order.' : 'Rewards are off. Everyone keeps the points they have.');
+	} else if (intent === 'add' || intent === 'update') {
+		const read = await readReward(fd);
+		if (read.error || !read.value) flash = fail(read.error ?? 'Couldn’t save that.');
+		else if (intent === 'add') {
+			const [row] = await db.insert(rewards).values({ ...read.value, sortOrder: read.value.pointsCost }).returning();
+			await audit(user, 'reward.create', 'reward', row.id, read.value);
+			flash = ok(`“${row.name}” added.`);
+		} else {
+			const active = bool(fd, 'active');
+			await db.update(rewards).set({ ...read.value, active, sortOrder: read.value.pointsCost }).where(eq(rewards.id, id));
+			await audit(user, 'reward.update', 'reward', id, { ...read.value, active });
+			flash = ok(`“${read.value.name}” saved.`);
+		}
+	} else if (intent === 'delete') {
+		try {
+			const [row] = await db.delete(rewards).where(eq(rewards.id, id)).returning();
+			if (row) {
+				await audit(user, 'reward.delete', 'reward', id, { name: row.name });
+				flash = ok(`“${row.name}” removed.`);
+			}
+		} catch {
+			// Orders that used it keep a link to it: hide it instead, so their history still reads right.
+			await db.update(rewards).set({ active: false }).where(eq(rewards.id, id));
+			flash = ok('That reward has been used, so it’s been switched off instead of removed.');
+		}
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const [loyalty, list, items, [stats]] = await Promise.all([
+	getSetting('loyalty'),
+	db.select().from(rewards).orderBy(asc(rewards.pointsCost), asc(rewards.sortOrder)),
+	db.select({ id: menuItems.id, name: menuItems.name, priceCents: menuItems.priceCents }).from(menuItems).orderBy(asc(menuItems.name)),
+	db
+		.select({
+			members: sql<number>`(select count(*) from ${users} where ${users.role} = 'customer')`,
+			outstanding: sql<number>`coalesce(sum(${pointsLedger.delta}), 0)`,
+			earned: sql<number>`coalesce(sum(case when ${pointsLedger.delta} > 0 and ${pointsLedger.reason} in ('earn', 'signup') then ${pointsLedger.delta} end), 0)`,
+			spent: sql<number>`coalesce(-sum(case when ${pointsLedger.reason} in ('redeem', 'return') then ${pointsLedger.delta} end), 0)`,
+		})
+		.from(pointsLedger),
+]);
+/** What a point is roughly worth to the customer, from the cheapest dollar reward. */
+const example = list.find((r) => r.active && r.kind === 'amount' && r.amountCents);
+const perHundred = loyalty.pointsPerDollar;
+---
+
+<Admin title="Rewards" eyebrow={loyalty.enabled ? 'Points programme · on' : 'Points programme · off'} flash={flash}>
+	<div class="rw" id="rewards" data-region>
+		<div class="rw__side stack">
+			<form method="post" data-enhance class="card stack">
+				<input type="hidden" name="intent" value="settings" />
+				<h2>How it works</h2>
+				<label class="row">
+					<input class="switch" type="checkbox" name="enabled" checked={loyalty.enabled} />
+					<span><strong>Rewards on</strong><small>Customers with an account earn points on every paid order and spend them in the cart.</small></span>
+				</label>
+				<label class="field"><span>Points per $1 spent</span><input type="number" name="pointsPerDollar" value={loyalty.pointsPerDollar} min="1" max="100" required /></label>
+				<label class="field">
+					<span>Welcome points for new accounts</span>
+					<input type="number" name="signupBonus" value={loyalty.signupBonus} min="0" max="10000" />
+					<small class="muted">A reason to sign up. Keep it small until sign-up emails are verified: anyone can make a new account.</small>
+				</label>
+				<button class="btn" type="submit">Save <Icon name="check" /></button>
+				<p class="small muted">
+					Points are earned on what’s actually paid, after any discount, once the order is paid. Cancelled or refunded orders give back the points they spent and lose the points they earned.
+					{example && ` Right now ${perHundred * 100} points (about $100 spent) is worth ${formatMoney(Math.round((example.amountCents! * perHundred * 100) / example.pointsCost))} in “${example.name}”.`}
+				</p>
+			</form>
+
+			<section class="card stack">
+				<h2>So far</h2>
+				<dl class="stats">
+					<div><dt class="label">Customer accounts</dt><dd class="num">{Number(stats?.members ?? 0)}</dd></div>
+					<div><dt class="label">Points held</dt><dd class="num">{Number(stats?.outstanding ?? 0).toLocaleString('en-AU')}</dd></div>
+					<div><dt class="label">Points earned</dt><dd class="num">{Number(stats?.earned ?? 0).toLocaleString('en-AU')}</dd></div>
+					<div><dt class="label">Points spent</dt><dd class="num">{Number(stats?.spent ?? 0).toLocaleString('en-AU')}</dd></div>
+				</dl>
+				<a class="link small" href="/admin/customers">See customers and their points</a>
+			</section>
+		</div>
+
+		<div class="stack">
+			<form method="post" data-enhance class="card stack" data-reward-form>
+				<input type="hidden" name="intent" value="add" />
+				<h2>Add a reward</h2>
+				<div class="grid2">
+					<label class="field"><span>Name</span><input name="name" required maxlength="60" placeholder="Free coffee" /></label>
+					<label class="field"><span>Costs (points)</span><input type="number" name="pointsCost" min="1" max="100000" required placeholder="100" /></label>
+				</div>
+				<label class="field"><span>Description <small>(optional)</small></span><input name="description" maxlength="140" placeholder="Any regular coffee, on us." /></label>
+				<div class="grid2">
+					<label class="field">
+						<span>Gives</span>
+						<select name="kind" data-kind>
+							<option value="item">A menu item, free</option>
+							<option value="amount">Dollars off the order</option>
+						</select>
+					</label>
+					<label class="field" data-for="item">
+						<span>Which item</span>
+						<select name="menuItemId">
+							{items.map((i) => <option value={i.id}>{i.name} (${formatCents(i.priceCents)})</option>)}
+						</select>
+					</label>
+					<label class="field" data-for="amount" hidden>
+						<span>Dollars off</span>
+						<input name="amount" inputmode="decimal" placeholder="5" maxlength="8" />
+					</label>
+				</div>
+				<button class="btn btn--sm" type="submit"><Icon name="plus" /> Add reward</button>
+			</form>
+
+			{
+				list.length === 0 ? (
+					<p class="empty card"><strong>No rewards yet.</strong>A free coffee for 100 points (about $100 spent) is a classic place to start.</p>
+				) : (
+					list.map((r) => (
+						<form method="post" data-enhance class:list={['card', 'stack', 'reward', { 'is-off': !r.active }]} data-reward-form>
+							<input type="hidden" name="id" value={r.id} />
+							<div class="grid2">
+								<label class="field"><span>Name</span><input name="name" value={r.name} required maxlength="60" /></label>
+								<label class="field"><span>Costs (points)</span><input type="number" name="pointsCost" value={r.pointsCost} min="1" max="100000" required /></label>
+							</div>
+							<label class="field"><span>Description</span><input name="description" value={r.description ?? ''} maxlength="140" /></label>
+							<div class="grid2">
+								<label class="field">
+									<span>Gives</span>
+									<select name="kind" data-kind>
+										<option value="item" selected={r.kind === 'item'}>A menu item, free</option>
+										<option value="amount" selected={r.kind === 'amount'}>Dollars off the order</option>
+									</select>
+								</label>
+								<label class="field" data-for="item" hidden={r.kind !== 'item'}>
+									<span>Which item</span>
+									<select name="menuItemId">
+										{!r.menuItemId && r.kind === 'item' && <option value="" selected>That item was removed: pick another</option>}
+										{items.map((i) => <option value={i.id} selected={i.id === r.menuItemId}>{i.name} (${formatCents(i.priceCents)})</option>)}
+									</select>
+								</label>
+								<label class="field" data-for="amount" hidden={r.kind !== 'amount'}>
+									<span>Dollars off</span>
+									<input name="amount" inputmode="decimal" value={r.amountCents ? formatCents(r.amountCents) : ''} maxlength="8" />
+								</label>
+							</div>
+							<div class="spread">
+								<label class="check small"><input type="checkbox" name="active" checked={r.active} /> Customers can choose it</label>
+								<div class="cluster">
+									<button class="btn btn--sm btn--ghost" type="submit" name="intent" value="update">Save</button>
+									<button class="icon-btn" type="submit" name="intent" value="delete" formnovalidate aria-label={`Remove ${r.name}`} title="Remove" data-confirm={`Remove “${r.name}”? Points customers already have are kept.`}>
+										<Icon name="trash" />
+									</button>
+								</div>
+							</div>
+						</form>
+					))
+				)
+			}
+		</div>
+	</div>
+</Admin>
+
+<script>
+	// Show the field that matches "Gives": a menu item or dollars off.
+	function sync(form: HTMLFormElement) {
+		const kind = form.querySelector<HTMLSelectElement>('[data-kind]')?.value;
+		for (const el of form.querySelectorAll<HTMLElement>('[data-for]')) el.hidden = el.dataset.for !== kind;
+	}
+	document.addEventListener('change', (e) => {
+		const t = e.target as HTMLElement;
+		if (t.matches('[data-kind]')) sync(t.closest('form')!);
+	});
+	for (const f of document.querySelectorAll<HTMLFormElement>('[data-reward-form]')) sync(f);
+</script>
+
+<style>
+	.rw {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+		gap: 20px;
+		align-items: start;
+	}
+
+	.row {
+		display: flex;
+		gap: 14px;
+		align-items: flex-start;
+		padding: 4px 0 12px;
+		border-bottom: 1px solid var(--line);
+		cursor: pointer;
+	}
+
+	.row span {
+		display: grid;
+		gap: 2px;
+	}
+
+	.row small {
+		color: var(--muted);
+		font-size: 0.84rem;
+	}
+
+	.grid2 {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 12px;
+	}
+
+	.reward.is-off {
+		opacity: 0.6;
+	}
+
+	.stats {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 14px;
+	}
+
+	.stats dd {
+		margin: 4px 0 0;
+		font-size: var(--step-2, 1.6rem);
+	}
+
+	@media (max-width: 900px) {
+		.rw {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

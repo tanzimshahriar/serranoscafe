@@ -38,7 +38,7 @@ const [[staff], events] = await Promise.all([
 ]);
 
 /* The order's story: when it was placed, then every change, with who made it. */
-const METHOD: Record<string, string> = { stripe: 'online by card', card: 'by card at the counter', cash: 'in cash', counter: 'at the counter' };
+const METHOD: Record<string, string> = { stripe: 'online by card', card: 'by card at the counter', cash: 'in cash', counter: 'at the counter', reward: 'in full by a reward or code' };
 const describe = (action: string, d: Record<string, unknown>): string | null => {
 	switch (action) {
 		case 'order.status':
@@ -88,7 +88,7 @@ const sourceLabel = {
 				<div class="cluster">
 					<span class="pill pill--ink">{STATUS_LABEL[order.status]}</span>
 					<span class:list={['pill', order.paymentStatus === 'paid' ? 'pill--ok' : order.paymentStatus === 'refunded' ? 'pill--line' : 'pill--danger']}>
-						{order.paymentStatus === 'paid' ? `Paid · ${order.paymentMethod === 'stripe' ? 'online' : order.paymentMethod}` : order.paymentStatus === 'refunded' ? 'Refunded' : 'Unpaid'}
+						{order.paymentStatus === 'paid' ? `Paid · ${order.paymentMethod === 'stripe' ? 'online' : order.paymentMethod === 'reward' ? 'reward' : order.paymentMethod}` : order.paymentStatus === 'refunded' ? 'Refunded' : 'Unpaid'}
 					</span>
 					<span class="pill pill--timber">{order.type === 'dine_in' ? `Table ${order.tableLabel}` : 'Pickup'}</span>
 				</div>
@@ -109,6 +109,14 @@ const sourceLabel = {
 					))
 				}
 			</ul>
+			{order.discountCents > 0 && (
+				<p class="spread small">
+					<span>
+						{order.discountLabel ?? 'Discount'} on {formatMoney(order.subtotalCents)}
+					</span>
+					<span class="num">−{formatMoney(order.discountCents)}</span>
+				</p>
+			)}
 			{order.notes && <p class="notice">“{order.notes}”</p>}
 			<div class="cluster">
 				{

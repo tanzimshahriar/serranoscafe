@@ -1,0 +1,249 @@
+---
+/**
+ * Offers: promo codes customers type in the cart. Percent or dollars off, with an optional
+ * minimum spend, dates, a total use limit and a once-per-customer rule. Limits are enforced by
+ * the database at checkout (see src/lib/rewards.ts), so they hold even under a rush.
+ */
+import { desc, eq, sql } from 'drizzle-orm';
+import Admin from '../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { offers, orders, type Offer } from '@serranos/db/schema';
+import { formatCents, formatMoney, parseDollars } from '@serranos/db/money';
+import { getDb } from '../../lib/db';
+import { afterPost, bool, fail, ok, readFlash, str, type Flash } from '../../lib/http';
+import { audit } from '../../lib/audit';
+import { CODE_RE, describeOffer, normalizeCode, OFFER_STATE_LABEL, offerState } from '../../lib/rewards';
+import { addDays, serviceDate, startOfServiceDate } from '../../lib/time';
+
+const user = Astro.locals.user!;
+const db = getDb();
+let flash: Flash | null = readFlash(Astro.url);
+
+/** A date field (Melbourne day) → when that day starts, or for "until", when the next day starts. */
+const dayStart = (ymd: string, until = false) => (/^\d{4}-\d{2}-\d{2}$/.test(ymd) ? startOfServiceDate(until ? addDays(ymd, 1) : ymd) : null);
+/** Back to the date field: an "until" stamp shows the last day it runs. */
+const ymd = (d: Date | null, until = false) => (d ? serviceDate(new Date(d.getTime() - (until ? 1 : 0))) : '');
+
+function readOffer(fd: FormData) {
+	const code = normalizeCode(str(fd, 'code', 30));
+	const name = str(fd, 'name', 80);
+	const kind = str(fd, 'kind', 10) === 'amount' ? 'amount' : 'percent';
+	const raw = str(fd, 'value', 10);
+	const value = kind === 'percent' ? Number(raw) : parseDollars(raw);
+	const minSpend = str(fd, 'minSpend', 10);
+	const minSpendCents = minSpend ? parseDollars(minSpend) : 0;
+	const maxRaw = str(fd, 'maxUses', 8);
+	const maxUses = maxRaw ? Number(maxRaw) : null;
+	const startsAt = dayStart(str(fd, 'starts', 10));
+	const endsAt = dayStart(str(fd, 'ends', 10), true);
+
+	if (!CODE_RE.test(code)) return { error: 'Codes are 3–24 letters or numbers, like WELCOME10.' };
+	if (!name) return { error: 'Add a short description customers will see, like “10% off your first order”.' };
+	if (kind === 'percent' && !(Number.isInteger(value) && value! >= 1 && value! <= 100)) return { error: 'Percent off must be a whole number from 1 to 100.' };
+	if (kind === 'amount' && !value) return { error: 'Set the dollars off, like 5.' };
+	if (minSpendCents === null) return { error: 'Minimum spend should be a dollar amount, like 20.' };
+	if (maxUses !== null && !(Number.isInteger(maxUses) && maxUses >= 1 && maxUses <= 1_000_000)) return { error: 'Use limit should be a whole number, or blank for no limit.' };
+	if (startsAt && endsAt && endsAt <= startsAt) return { error: 'The end date is before the start date.' };
+	return {
+		value: { code, name, kind, value: value!, minSpendCents, maxUses, startsAt, endsAt, oncePerCustomer: bool(fd, 'oncePerCustomer'), active: bool(fd, 'active') } as const,
+	};
+}
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+	const id = str(fd, 'id', 40);
+	try {
+		if (intent === 'add' || intent === 'update') {
+			const read = readOffer(fd);
+			if (read.error || !read.value) flash = fail(read.error ?? 'Couldn’t save that.');
+			else if (intent === 'add') {
+				const [row] = await db.insert(offers).values(read.value).returning();
+				await audit(user, 'offer.create', 'offer', row.id, read.value);
+				flash = ok(`${row.code} is ready.`);
+			} else {
+				const [current] = await db.select().from(offers).where(eq(offers.id, id));
+				if (current && read.value.maxUses !== null && read.value.maxUses < current.uses) {
+					flash = fail(`It’s been used ${current.uses} times already, so the limit can’t be lower than that.`);
+				} else {
+					await db.update(offers).set(read.value).where(eq(offers.id, id));
+					await audit(user, 'offer.update', 'offer', id, read.value);
+					flash = ok(`${read.value.code} saved.`);
+				}
+			}
+		} else if (intent === 'delete') {
+			const [row] = await db.select().from(offers).where(eq(offers.id, id));
+			if (row && row.uses > 0) {
+				// Orders still point at it: keep it for their history, just switch it off.
+				await db.update(offers).set({ active: false }).where(eq(offers.id, id));
+				await audit(user, 'offer.disable', 'offer', id, { code: row.code });
+				flash = ok(`${row.code} has been used, so it’s switched off rather than deleted.`);
+			} else if (row) {
+				await db.delete(offers).where(eq(offers.id, id));
+				await audit(user, 'offer.delete', 'offer', id, { code: row.code });
+				flash = ok(`${row.code} deleted.`);
+			}
+		}
+	} catch (err) {
+		flash = String(err).includes('UNIQUE') ? fail('There’s already an offer with that code.') : fail('Couldn’t save that.');
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const [list, totals] = await Promise.all([
+	db.select().from(offers).orderBy(desc(offers.createdAt)),
+	db
+		.select({ offerId: orders.offerId, n: sql<number>`count(*)`, discount: sql<number>`coalesce(sum(${orders.discountCents}), 0)`, revenue: sql<number>`coalesce(sum(${orders.totalCents}), 0)` })
+		.from(orders)
+		.where(sql`${orders.offerId} is not null and ${orders.paymentStatus} = 'paid'`)
+		.groupBy(orders.offerId),
+]);
+const byOffer = new Map(totals.map((t) => [t.offerId, t]));
+const pillFor = (o: Offer) => ({ active: 'pill--ok', scheduled: 'pill--timber', off: 'pill--line', ended: 'pill--line', used_up: 'pill--warn' })[offerState(o)];
+---
+
+<Admin title="Offers & codes" eyebrow={`${list.filter((o) => offerState(o) === 'active').length} live`} flash={flash}>
+	<div id="offers" data-region class="stack" style="--gap:20px">
+		<form method="post" data-enhance class="card stack" data-offer-form>
+			<input type="hidden" name="intent" value="add" />
+			<h2>New code</h2>
+			<div class="og">
+				<label class="field"><span>Code</span><input name="code" required maxlength="24" placeholder="WELCOME10" autocapitalize="characters" class="num" /></label>
+				<label class="field og__wide"><span>What customers see</span><input name="name" required maxlength="80" placeholder="10% off your first order" /></label>
+				<label class="field">
+					<span>Discount</span>
+					<select name="kind" data-kind>
+						<option value="percent">Percent off</option>
+						<option value="amount">Dollars off</option>
+					</select>
+				</label>
+				<label class="field"><span data-value-label>Percent</span><input name="value" required inputmode="decimal" maxlength="8" placeholder="10" /></label>
+				<label class="field"><span>Min. spend ($)</span><input name="minSpend" inputmode="decimal" maxlength="8" placeholder="none" /></label>
+				<label class="field"><span>Starts</span><input type="date" name="starts" /></label>
+				<label class="field"><span>Ends (last day)</span><input type="date" name="ends" /></label>
+				<label class="field"><span>Use limit</span><input type="number" name="maxUses" min="1" max="1000000" placeholder="no limit" /></label>
+			</div>
+			<div class="spread">
+				<div class="cluster">
+					<label class="check small"><input type="checkbox" name="oncePerCustomer" /> Once per customer (needs an account)</label>
+					<label class="check small"><input type="checkbox" name="active" checked /> Live</label>
+				</div>
+				<button class="btn btn--sm" type="submit"><Icon name="plus" /> Create code</button>
+			</div>
+		</form>
+
+		{
+			list.length === 0 ? (
+				<p class="empty card"><strong>No codes yet.</strong>Try a WELCOME10 for first orders, or a quiet-day special to share in the newsletter.</p>
+			) : (
+				list.map((o) => {
+					const t = byOffer.get(o.id);
+					const state = offerState(o);
+					return (
+						<form method="post" data-enhance class:list={['card', 'stack', { 'is-off': state !== 'active' }]} data-offer-form>
+							<input type="hidden" name="id" value={o.id} />
+							<div class="spread">
+								<div class="cluster">
+									<strong class="num offer__code">{o.code}</strong>
+									<span class:list={['pill', pillFor(o)]}>{OFFER_STATE_LABEL[state]}</span>
+									<span class="small muted">{describeOffer(o)}</span>
+								</div>
+								<span class="small muted num">
+									Used {o.uses}
+									{o.maxUses !== null && ` of ${o.maxUses}`}
+									{t && ` · ${Number(t.n)} paid · ${formatMoney(Number(t.discount))} off · ${formatMoney(Number(t.revenue))} taken`}
+								</span>
+							</div>
+							<details class="offer__edit">
+								<summary class="link small">Edit</summary>
+								<div class="og">
+									<label class="field"><span>Code</span><input name="code" value={o.code} required maxlength="24" class="num" /></label>
+									<label class="field og__wide"><span>What customers see</span><input name="name" value={o.name} required maxlength="80" /></label>
+									<label class="field">
+										<span>Discount</span>
+										<select name="kind" data-kind>
+											<option value="percent" selected={o.kind === 'percent'}>Percent off</option>
+											<option value="amount" selected={o.kind === 'amount'}>Dollars off</option>
+										</select>
+									</label>
+									<label class="field"><span data-value-label>{o.kind === 'percent' ? 'Percent' : 'Dollars'}</span><input name="value" value={o.kind === 'percent' ? o.value : formatCents(o.value)} required inputmode="decimal" maxlength="8" /></label>
+									<label class="field"><span>Min. spend ($)</span><input name="minSpend" value={o.minSpendCents ? formatCents(o.minSpendCents) : ''} inputmode="decimal" maxlength="8" placeholder="none" /></label>
+									<label class="field"><span>Starts</span><input type="date" name="starts" value={ymd(o.startsAt)} /></label>
+									<label class="field"><span>Ends (last day)</span><input type="date" name="ends" value={ymd(o.endsAt, true)} /></label>
+									<label class="field"><span>Use limit</span><input type="number" name="maxUses" value={o.maxUses ?? ''} min="1" max="1000000" placeholder="no limit" /></label>
+								</div>
+								<div class="spread">
+									<div class="cluster">
+										<label class="check small"><input type="checkbox" name="oncePerCustomer" checked={o.oncePerCustomer} /> Once per customer</label>
+										<label class="check small"><input type="checkbox" name="active" checked={o.active} /> Live</label>
+									</div>
+									<div class="cluster">
+										<button class="btn btn--sm btn--ghost" type="submit" name="intent" value="update">Save</button>
+										<button class="icon-btn" type="submit" name="intent" value="delete" formnovalidate aria-label={`Delete ${o.code}`} title={o.uses ? 'Switch off' : 'Delete'} data-confirm={o.uses ? `${o.code} has been used, so it will be switched off and kept for the records. Continue?` : `Delete ${o.code}?`}>
+											<Icon name="trash" />
+										</button>
+									</div>
+								</div>
+							</details>
+						</form>
+					);
+				})
+			)
+		}
+	</div>
+</Admin>
+
+<script>
+	// "Percent" or "Dollars" above the value, to match the discount type.
+	document.addEventListener('change', (e) => {
+		const t = e.target as HTMLSelectElement;
+		if (!t.matches('[data-kind]')) return;
+		const label = t.closest('form')?.querySelector('[data-value-label]');
+		if (label) label.textContent = t.value === 'percent' ? 'Percent' : 'Dollars';
+	});
+</script>
+
+<style>
+	.og {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 12px;
+	}
+
+	.og__wide {
+		grid-column: span 3;
+	}
+
+	.offer__code {
+		font-size: 1.05rem;
+		letter-spacing: 0.04em;
+	}
+
+	.is-off {
+		opacity: 0.7;
+	}
+
+	.offer__edit > summary {
+		width: max-content;
+		cursor: pointer;
+	}
+
+	.offer__edit[open] > summary {
+		margin-bottom: 14px;
+	}
+
+	.offer__edit .og {
+		margin-bottom: 14px;
+	}
+
+	@media (max-width: 900px) {
+		.og {
+			grid-template-columns: 1fr 1fr;
+		}
+
+		.og__wide {
+			grid-column: span 2;
+		}
+	}
+</style>

@@ -25,6 +25,8 @@ import { getStripe } from './stripe';
 import { sendEmail } from './email';
 import { orderEmail } from './email-templates';
 import { getSetting } from './settings';
+import { discountWrites, settleQuietly, type Discount } from './rewards';
+import type { BatchItem } from 'drizzle-orm/batch';
 
 export const MAX_LINES = 40;
 export const MAX_QTY = 30;
@@ -149,6 +151,8 @@ export interface NewOrder {
 	createdById?: string | null;
 	lines: PricedLine[];
 	subtotalCents: number;
+	/** From `quoteDiscount`. Its code use and points are taken in the same batch as the order. */
+	discount?: Discount | null;
 }
 
 export async function createOrder(input: NewOrder): Promise<Order> {
@@ -158,8 +162,9 @@ export async function createOrder(input: NewOrder): Promise<Order> {
 	const id = crypto.randomUUID();
 	const now = new Date();
 	const awaitingStripe = input.paymentMethod === 'stripe';
+	const discountCents = Math.min(input.discount?.cents ?? 0, input.subtotalCents);
 
-	const [[order]] = await db.batch([
+	const [[order]] = (await db.batch([
 		db
 			.insert(orders)
 			.values({
@@ -182,11 +187,18 @@ export async function createOrder(input: NewOrder): Promise<Order> {
 				deviceHash: input.deviceHash ?? null,
 				createdById: input.createdById ?? null,
 				subtotalCents: input.subtotalCents,
-				totalCents: input.subtotalCents,
+				discountCents,
+				discountLabel: input.discount?.label ?? null,
+				offerId: input.discount?.offerId ?? null,
+				rewardId: input.discount?.rewardId ?? null,
+				totalCents: input.subtotalCents - discountCents,
 			})
 			.returning(),
 		db.insert(orderItems).values(input.lines.map((l) => ({ ...l, orderId: id }))),
-	]);
+		// Refused by the database if the points or the code use aren't there any more: then no order.
+		...discountWrites(input.discount, id, input.userId ?? null),
+	] as [BatchItem<'sqlite'>, ...BatchItem<'sqlite'>[]])) as [Order[], ...unknown[]];
+	if (order.paymentStatus === 'paid') await settleQuietly(order.id);
 	return order;
 }
 
@@ -214,9 +226,26 @@ export async function startCheckout(order: Order, items: Pick<OrderItem, 'name' 
 		if (existing.status === 'complete') return `${orderUrl(order.id)}?session_id=${existing.id}`;
 	}
 
+	// A discount goes to Stripe as a one-off coupon for exactly this order, so the card is charged
+	// the order's total and the receipt still lists every item.
+	const discounts =
+		order.discountCents > 0
+			? [
+					{
+						coupon: (
+							await stripe.coupons.create(
+								{ amount_off: order.discountCents, currency: CURRENCY, duration: 'once', max_redemptions: 1, name: (order.discountLabel ?? 'Discount').slice(0, 40) },
+								{ idempotencyKey: `coupon-${order.id}` },
+							)
+						).id,
+					},
+				]
+			: undefined;
+
 	const session = await stripe.checkout.sessions.create(
 		{
 			mode: 'payment',
+			discounts,
 			currency: CURRENCY,
 			line_items: items.map((i) => ({
 				quantity: i.quantity,
@@ -279,6 +308,7 @@ export async function markPaidFromStripe(session: {
 
 	if (updated) {
 		await audit(STRIPE_ACTOR, 'order.paid', 'order', orderId, { method: 'stripe', number: order.number, totalCents: order.totalCents });
+		await settleQuietly(orderId);
 		await sendOrderConfirmation(updated, found.items);
 	}
 	return updated ?? order;
@@ -291,7 +321,10 @@ export async function expireCheckout(sessionId: string) {
 		.set({ status: 'cancelled' })
 		.where(and(eq(orders.stripeSessionId, sessionId), eq(orders.status, 'pending_payment')))
 		.returning({ id: orders.id, number: orders.number });
-	for (const r of rows) await audit(STRIPE_ACTOR, 'order.checkout_expired', 'order', r.id, { number: r.number });
+	for (const r of rows) {
+		await audit(STRIPE_ACTOR, 'order.checkout_expired', 'order', r.id, { number: r.number });
+		await settleQuietly(r.id);
+	}
 }
 
 /**
@@ -315,10 +348,13 @@ export async function markRefundedFromStripe(paymentIntentId: string) {
 		.set({ paymentStatus: 'refunded' })
 		.where(and(eq(orders.stripePaymentIntentId, paymentIntentId), ne(orders.paymentStatus, 'refunded')))
 		.returning({ id: orders.id, number: orders.number, totalCents: orders.totalCents });
-	for (const r of rows) await audit(STRIPE_ACTOR, 'order.refund', 'order', r.id, { number: r.number, totalCents: r.totalCents, method: 'stripe' });
+	for (const r of rows) {
+		await audit(STRIPE_ACTOR, 'order.refund', 'order', r.id, { number: r.number, totalCents: r.totalCents, method: 'stripe' });
+		await settleQuietly(r.id);
+	}
 }
 
-/** How Stripe shows up in the activity log and order timelines. */
+/** How Stripe shows up in order timelines. */
 const STRIPE_ACTOR = { id: 'stripe', email: 'Stripe' };
 
 export async function sendOrderConfirmation(order: Order, items?: OrderItem[]) {
@@ -333,6 +369,8 @@ export async function sendOrderConfirmation(order: Order, items?: OrderItem[]) {
 				type: order.type,
 				tableLabel: order.tableLabel,
 				items: lines,
+				discountCents: order.discountCents,
+				discountLabel: order.discountLabel,
 				totalCents: order.totalCents,
 				paid: order.paymentStatus === 'paid',
 				pickupMinutes,

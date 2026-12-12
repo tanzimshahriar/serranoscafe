@@ -173,6 +173,12 @@ const detail = !order
 						))}
 					</ul>
 					{order.notes && <p class="notice small">“{order.notes}”</p>}
+					{order.discountCents > 0 && (
+						<div class="spread small muted">
+							<span>{order.discountLabel ?? 'Discount'}</span>
+							<span class="num">−{formatMoney(order.discountCents)}</span>
+						</div>
+					)}
 					<div class="spread receipt__total">
 						<span>Total</span>
 						<span class="num">{formatMoney(order.totalCents)}</span>

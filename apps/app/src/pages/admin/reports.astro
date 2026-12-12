@@ -29,6 +29,8 @@ const [[summary], [items], byDay, byType, bySource, byMethod, topItems, stamps] 
 			unpaid: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'unpaid' and ${orders.status} not in ('pending_payment', 'cancelled') then ${orders.totalCents} else 0 end), 0)`,
 			refunded: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'refunded' then ${orders.totalCents} else 0 end), 0)`,
 			cancelled: sql<number>`count(case when ${orders.status} = 'cancelled' then 1 end)`,
+			discounts: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.discountCents} else 0 end), 0)`,
+			discounted: sql<number>`count(case when ${orders.paymentStatus} = 'paid' and ${orders.discountCents} > 0 then 1 end)`,
 		})
 		.from(orders)
 		.where(inRange),
@@ -112,7 +114,7 @@ const maxOf = (xs: number[]) => Math.max(0, ...xs);
 
 const TYPE_LABEL: Record<string, string> = { dine_in: 'Dine-in', pickup: 'Takeaway' };
 const SOURCE_LABEL: Record<string, string> = { online: 'Online', table: 'Table QR', staff: 'Staff (counter)' };
-const METHOD_LABEL: Record<string, string> = { stripe: 'Online card', card: 'Card at counter', cash: 'Cash', counter: 'At counter' };
+const METHOD_LABEL: Record<string, string> = { stripe: 'Online card', card: 'Card at counter', cash: 'Cash', counter: 'At counter', reward: 'Covered by a reward or code' };
 
 const qs = (r: Pick<DateRange, 'from' | 'to'>, extra: Record<string, string> = {}) => `?${new URLSearchParams({ from: r.from, to: r.to, ...extra })}`;
 const prev = shift(range, -1)!;
@@ -167,9 +169,10 @@ const next = shift(range, 1);
 			</div>
 		</dl>
 		{
-			(num(summary?.unpaid) > 0 || num(summary?.refunded) > 0) && (
+			(num(summary?.unpaid) > 0 || num(summary?.refunded) > 0 || num(summary?.discounts) > 0) && (
 				<div class="cluster">
 					{num(summary?.unpaid) > 0 && <span class="pill pill--danger">Still unpaid {formatMoney(num(summary?.unpaid))}</span>}
+					{num(summary?.discounts) > 0 && <span class="pill pill--line">Rewards & codes took off {formatMoney(num(summary?.discounts))} on {num(summary?.discounted)} orders</span>}
 					{num(summary?.refunded) > 0 && <span class="pill pill--line">Refunded {formatMoney(num(summary?.refunded))}</span>}
 				</div>
 			)

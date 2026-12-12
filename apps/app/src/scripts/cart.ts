@@ -63,6 +63,123 @@ if (root) {
 		else lines.push({ id, qty: q });
 		save();
 		render();
+		requote();
+	}
+
+	/* -------------------------------------------------- rewards & codes */
+
+	// The menu page is cached for everyone, so anything personal (points, rewards) is fetched here.
+	// Discounts shown in the cart are a preview from /api/quote; checkout works them out again.
+	interface Rewards {
+		enabled: boolean;
+		member?: boolean;
+		points?: number;
+		pointsPerDollar?: number;
+		signupBonus?: number;
+		rewards?: { id: string; name: string; pointsCost: number; affordable: boolean }[];
+	}
+	let rewards: Rewards | null = null;
+	let discount: { cents: number; label: string } | null = null;
+	const payable = () => Math.max(0, total() - (discount?.cents ?? 0));
+
+	const rewardBox = root.querySelector<HTMLElement>('[data-rewards]');
+	const rewardSelect = root.querySelector<HTMLSelectElement>('[data-reward]');
+	const pointsLabel = root.querySelector<HTMLElement>('[data-points]');
+	const codeInput = root.querySelector<HTMLInputElement>('[data-code]');
+	const dealMsg = root.querySelector<HTMLElement>('[data-deal-msg]');
+	const join = root.querySelector<HTMLElement>('[data-join]');
+	const discountRow = root.querySelector<HTMLElement>('[data-discount-row]');
+	const applyButton = root.querySelector<HTMLButtonElement>('[data-code-apply]');
+
+	function say(text: string, kind: 'ok' | 'error' | '' = '') {
+		if (!dealMsg) return;
+		dealMsg.textContent = text;
+		dealMsg.dataset.kind = kind;
+		dealMsg.hidden = !text;
+	}
+
+	function renderRewardsHint() {
+		if (!rewards?.enabled || !join) return;
+		const earn = Math.floor((payable() * (rewards.pointsPerDollar ?? 1)) / 100);
+		if (rewards.member) {
+			join.textContent = earn > 0 ? `You’ll earn ${earn} points on this order.` : '';
+			join.hidden = earn <= 0;
+			return;
+		}
+		const next = encodeURIComponent(location.pathname + location.search);
+		join.replaceChildren(
+			Object.assign(document.createElement('a'), { className: 'link', href: `/login?next=${next}`, textContent: 'Sign in' }),
+			' or ',
+			Object.assign(document.createElement('a'), { className: 'link', href: `/signup?next=${next}`, textContent: 'create an account' }),
+			` to earn ${earn > 0 ? `${earn} points on this order` : 'points'} towards free food${rewards.signupBonus ? `, plus ${rewards.signupBonus} welcome points` : ''}.`,
+		);
+		join.hidden = false;
+	}
+
+	let rewardsLoaded = false;
+	async function loadRewards() {
+		if (rewardsLoaded) return;
+		rewardsLoaded = true;
+		try {
+			const res = await fetch('/api/me/rewards', { headers: { accept: 'application/json' } });
+			rewards = (await res.json()) as Rewards;
+		} catch {
+			return;
+		}
+		if (!rewards.enabled) return;
+		if (rewards.member && rewardBox && rewardSelect && rewards.rewards?.length) {
+			for (const r of rewards.rewards) {
+				const need = r.pointsCost - (rewards.points ?? 0);
+				const option = new Option(r.affordable ? `${r.name} · ${r.pointsCost} points` : `${r.name} · ${need} more points to go`, r.id);
+				option.disabled = !r.affordable;
+				rewardSelect.add(option);
+			}
+			if (pointsLabel) pointsLabel.textContent = `(you have ${rewards.points ?? 0} points)`;
+			rewardBox.hidden = false;
+		}
+		renderRewardsHint();
+	}
+
+	let quoteTimer = 0;
+	let quoteSeq = 0;
+	async function quote(): Promise<void> {
+		const code = codeInput?.value.trim() ?? '';
+		const reward = rewardSelect?.value ?? '';
+		const seq = ++quoteSeq;
+		if ((!code && !reward) || !lines.length) {
+			discount = null;
+			if (!code && !reward) say('');
+			renderTotals();
+			return;
+		}
+		const body = new FormData();
+		if (code) body.set('code', code);
+		if (reward) body.set('reward', reward);
+		body.set('cart', JSON.stringify(lines));
+		try {
+			const res = await fetch('/api/quote', { method: 'POST', body, headers: { accept: 'application/json' } });
+			const data = (await res.json().catch(() => ({}))) as { discountCents?: number; label?: string; error?: string };
+			if (seq !== quoteSeq) return; // a newer check is on its way
+			if (res.ok && data.discountCents) {
+				discount = { cents: data.discountCents, label: data.label ?? 'Discount' };
+				say(`${discount.label} applied.`, 'ok');
+			} else {
+				discount = null;
+				// A reward that can't be used is unpicked, so the order doesn't go in asking for it.
+				if (reward && rewardSelect) rewardSelect.value = '';
+				say(data.error ?? 'That didn’t work. Please try again.', 'error');
+			}
+		} catch {
+			discount = null;
+			say('No connection. Check your internet and try again.', 'error');
+		}
+		renderTotals();
+	}
+	/** The cart changed: a percent-off or a free item may be worth something else now. */
+	function requote() {
+		if (!discount && !codeInput?.value.trim() && !rewardSelect?.value) return;
+		clearTimeout(quoteTimer);
+		quoteTimer = window.setTimeout(quote, 350);
 	}
 
 	/* -------------------------------------------------------------- render */
@@ -121,14 +238,26 @@ if (root) {
 		if (!list) return;
 		list.replaceChildren(...lines.map(lineEl));
 		if (empty) empty.hidden = lines.length > 0;
-		if (sum) sum.textContent = fmt(total());
+		renderTotals();
+	}
+
+	function renderTotals() {
+		if (sum) sum.textContent = fmt(payable());
+		if (discountRow) {
+			discountRow.hidden = !discount;
+			if (discount) {
+				discountRow.querySelector('[data-discount-label]')!.textContent = discount.label;
+				discountRow.querySelector('[data-discount-amount]')!.textContent = `−${fmt(Math.min(discount.cents, total()))}`;
+			}
+		}
+		renderRewardsHint();
 		updateSubmit();
 	}
 
 	function updateSubmit() {
 		if (!submitLabel || !form) return;
 		const payment = (form.elements.namedItem('payment') as RadioNodeList | HTMLInputElement | null)?.value;
-		submitLabel.textContent = payment === 'stripe' ? `Pay ${fmt(total())}` : 'Send to the kitchen';
+		submitLabel.textContent = payment === 'stripe' && payable() > 0 ? `Pay ${fmt(payable())}` : 'Send to the kitchen';
 		if (submit) submit.disabled = lines.length === 0;
 	}
 
@@ -165,6 +294,12 @@ if (root) {
 		if (t.closest('[data-cart-open]')) {
 			renderCart();
 			dialog?.showModal();
+			void loadRewards();
+		}
+		if (t.closest('[data-code-apply]')) {
+			if (rewardSelect) rewardSelect.value = '';
+			if (!codeInput?.value.trim()) say('Type your code first.', 'error');
+			else void quote();
 		}
 		if (t.closest('[data-cart-close]')) dialog?.close();
 	});
@@ -191,7 +326,23 @@ if (root) {
 	});
 
 	form?.addEventListener('change', (event) => {
-		if ((event.target as HTMLInputElement).name === 'payment') updateSubmit();
+		const name = (event.target as HTMLInputElement).name;
+		if (name === 'payment') updateSubmit();
+		if (name === 'reward') {
+			// One offer per order: picking a reward clears the code.
+			if (codeInput) codeInput.value = '';
+			void quote();
+		}
+	});
+
+	// Enter in the code box applies the code instead of placing the order.
+	codeInput?.addEventListener('keydown', (event) => {
+		if (event.key !== 'Enter') return;
+		event.preventDefault();
+		applyButton?.click();
+	});
+	codeInput?.addEventListener('input', () => {
+		if (!codeInput.value.trim() && discount && !rewardSelect?.value) void quote();
 	});
 
 	/* ------------------------------------------------- takeaway or table */
@@ -270,6 +421,7 @@ if (root) {
 				order?: { id: string; number: number };
 				error?: string;
 				unavailable?: string[];
+				discount?: boolean;
 			};
 			if (res.ok && data.redirect) {
 				if (data.order) {
@@ -296,6 +448,12 @@ if (root) {
 				save();
 				render();
 				renderCart();
+			}
+			if (data.discount) {
+				// The code or reward was refused: drop it from the total so what's shown is what's charged.
+				discount = null;
+				say(data.error ?? '', 'error');
+				renderTotals();
 			}
 			showError(data.error ?? 'Something went wrong. Please try again.');
 		} catch {

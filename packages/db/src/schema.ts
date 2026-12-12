@@ -8,7 +8,7 @@
  *   interactive transactions, so nothing here relies on them.
  */
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { check, index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 const id = () =>
 	text('id')
@@ -180,7 +180,8 @@ export const ORDER_STATUSES = [
 	'cancelled',
 ] as const;
 export const PAYMENT_STATUSES = ['unpaid', 'paid', 'refunded'] as const;
-export const PAYMENT_METHODS = ['stripe', 'counter', 'cash', 'card'] as const;
+/** `reward`: a reward or offer covered the whole order, so there was nothing to pay. */
+export const PAYMENT_METHODS = ['stripe', 'counter', 'cash', 'card', 'reward'] as const;
 export const ORDER_SOURCES = ['online', 'table', 'staff'] as const;
 
 export type OrderType = (typeof ORDER_TYPES)[number];
@@ -217,6 +218,12 @@ export const orders = sqliteTable(
 		deviceHash: text('device_hash'),
 		notes: text('notes'),
 		subtotalCents: integer('subtotal_cents').notNull(),
+		/** Taken off by an offer code or a reward. `total = subtotal - discount`. */
+		discountCents: integer('discount_cents').notNull().default(0),
+		/** Snapshot of what the discount was, e.g. "Code WELCOME10" or "Reward: Free coffee". */
+		discountLabel: text('discount_label'),
+		offerId: text('offer_id').references(() => offers.id, { onDelete: 'set null' }),
+		rewardId: text('reward_id').references(() => rewards.id, { onDelete: 'set null' }),
 		totalCents: integer('total_cents').notNull(),
 		stripeSessionId: text('stripe_session_id').unique(),
 		stripePaymentIntentId: text('stripe_payment_intent_id'),
@@ -252,6 +259,111 @@ export const orderItems = sqliteTable(
 		lineTotalCents: integer('line_total_cents').notNull(),
 	},
 	(t) => [index('order_items_order_idx').on(t.orderId)],
+);
+
+/* -------------------------------------------------------- offers & rewards */
+
+export const DISCOUNT_KINDS = ['percent', 'amount'] as const;
+export type DiscountKind = (typeof DISCOUNT_KINDS)[number];
+
+/**
+ * Promo codes. The use cap is enforced by the database itself (CHECK on `uses`), so two orders
+ * racing for the last use can never both get it.
+ */
+export const offers = sqliteTable(
+	'offers',
+	{
+		id: id(),
+		/** What the customer types. Stored upper-cased. */
+		code: text('code').notNull().unique(),
+		/** Customer-facing description, e.g. "10% off your first order". */
+		name: text('name').notNull(),
+		kind: text('kind', { enum: DISCOUNT_KINDS }).notNull(),
+		/** Percent (1–100) for `percent`, cents for `amount`. */
+		value: integer('value').notNull(),
+		minSpendCents: integer('min_spend_cents').notNull().default(0),
+		startsAt: integer('starts_at', { mode: 'timestamp_ms' }),
+		endsAt: integer('ends_at', { mode: 'timestamp_ms' }),
+		/** Total uses allowed across everyone. Null = no cap. */
+		maxUses: integer('max_uses'),
+		uses: integer('uses').notNull().default(0),
+		/** Signed-in customers only, once each. */
+		oncePerCustomer: bool('once_per_customer').notNull().default(false),
+		active: bool('active').notNull().default(true),
+		createdAt: createdAt(),
+		updatedAt: updatedAt(),
+	},
+	(t) => [check('offers_uses_cap', sql`${t.maxUses} IS NULL OR ${t.uses} <= ${t.maxUses}`), check('offers_uses_min', sql`${t.uses} >= 0`)],
+);
+
+/** One row per order that used an offer. Unique per (offer, customer), which enforces "once each". */
+export const offerRedemptions = sqliteTable(
+	'offer_redemptions',
+	{
+		id: id(),
+		offerId: text('offer_id')
+			.notNull()
+			.references(() => offers.id, { onDelete: 'cascade' }),
+		orderId: text('order_id')
+			.notNull()
+			.references(() => orders.id, { onDelete: 'cascade' }),
+		/** Set only for once-per-customer offers. */
+		userId: text('user_id').references(() => user.id, { onDelete: 'cascade' }),
+		createdAt: createdAt(),
+	},
+	(t) => [uniqueIndex('offer_redemptions_order_idx').on(t.orderId), uniqueIndex('offer_redemptions_once_idx').on(t.offerId, t.userId)],
+);
+
+export const REWARD_KINDS = ['amount', 'item'] as const;
+export type RewardKind = (typeof REWARD_KINDS)[number];
+
+/** What points can be spent on. */
+export const rewards = sqliteTable('rewards', {
+	id: id(),
+	name: text('name').notNull(),
+	description: text('description'),
+	pointsCost: integer('points_cost').notNull(),
+	/** `amount`: dollars off. `item`: one of `menuItemId` free (it must be in the order). */
+	kind: text('kind', { enum: REWARD_KINDS }).notNull(),
+	amountCents: integer('amount_cents'),
+	menuItemId: text('menu_item_id').references(() => menuItems.id, { onDelete: 'set null' }),
+	active: bool('active').notNull().default(true),
+	sortOrder: integer('sort_order').notNull().default(0),
+	createdAt: createdAt(),
+	updatedAt: updatedAt(),
+});
+
+export const POINT_REASONS = ['earn', 'redeem', 'return', 'reverse', 'signup', 'adjust'] as const;
+export type PointReason = (typeof POINT_REASONS)[number];
+
+/**
+ * Every change to a customer's points. The balance is the sum, so it can't drift from the history.
+ * - One row per (order, reason): earning, spending, giving back or taking back for an order each
+ *   happen at most once, however many times a webhook or a page retries.
+ * - A trigger (migration 0003) refuses a `redeem` or `adjust` that would take the balance below
+ *   zero, inside the same atomic batch as the order, so points can never be spent twice.
+ */
+export const pointsLedger = sqliteTable(
+	'points_ledger',
+	{
+		id: id(),
+		userId: text('user_id')
+			.notNull()
+			.references(() => user.id, { onDelete: 'cascade' }),
+		delta: integer('delta').notNull(),
+		reason: text('reason', { enum: POINT_REASONS }).notNull(),
+		orderId: text('order_id').references(() => orders.id, { onDelete: 'set null' }),
+		note: text('note'),
+		actorId: text('actor_id'),
+		createdAt: createdAt(),
+	},
+	(t) => [
+		index('points_user_idx').on(t.userId, t.createdAt),
+		uniqueIndex('points_order_reason_idx').on(t.orderId, t.reason),
+		uniqueIndex('points_signup_idx')
+			.on(t.userId)
+			.where(sql`reason = 'signup'`),
+	],
 );
 
 /** Atomic counters (daily order numbers). `INSERT … ON CONFLICT DO UPDATE … RETURNING` is one statement on both drivers. */
@@ -358,3 +470,6 @@ export type OrderItem = typeof orderItems.$inferSelect;
 export type Subscriber = typeof subscribers.$inferSelect;
 export type Campaign = typeof campaigns.$inferSelect;
 export type User = typeof user.$inferSelect;
+export type Offer = typeof offers.$inferSelect;
+export type Reward = typeof rewards.$inferSelect;
+export type PointsEntry = typeof pointsLedger.$inferSelect;

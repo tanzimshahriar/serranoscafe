@@ -40,17 +40,19 @@ const groups: { label: string; links: { href: string; label: string; icon: IconN
 		],
 	},
 	{
-		label: 'People',
+		label: 'Customers',
 		links: [
+			{ href: '/admin/customers', label: 'Customers', icon: 'user', adminOnly: true },
+			{ href: '/admin/rewards', label: 'Rewards', icon: 'gift', adminOnly: true },
+			{ href: '/admin/offers', label: 'Offers & codes', icon: 'tag', adminOnly: true },
 			{ href: '/admin/newsletter', label: 'Newsletter', icon: 'mail', adminOnly: true },
-			{ href: '/admin/team', label: 'Team', icon: 'users', adminOnly: true },
 		],
 	},
 	{
 		label: 'System',
 		links: [
+			{ href: '/admin/team', label: 'Team', icon: 'users', adminOnly: true },
 			{ href: '/admin/settings', label: 'Settings', icon: 'settings', adminOnly: true },
-			{ href: '/admin/activity', label: 'Activity', icon: 'edit', adminOnly: true },
 		],
 	},
 ];

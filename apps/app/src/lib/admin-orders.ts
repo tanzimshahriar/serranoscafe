@@ -7,6 +7,7 @@ import { isAdmin, type SessionUser } from './auth';
 import { fail, ok, str, type Flash } from './http';
 import { getOrder, NEXT_STATUS, setOrderStatus, STATUS_LABEL } from './orders';
 import { getStripe } from './stripe';
+import { settleQuietly } from './rewards';
 
 export async function handleOrderAction(user: SessionUser, fd: FormData): Promise<Flash> {
 	const intent = str(fd, 'intent', 20);
@@ -38,6 +39,7 @@ export async function handleOrderAction(user: SessionUser, fd: FormData): Promis
 			if (order.status === 'completed' || order.status === 'cancelled') return fail('That order is already closed.');
 			await setOrderStatus(id, 'cancelled');
 			await audit(user, 'order.cancel', 'order', id, { number: order.number, paid: order.paymentStatus === 'paid' });
+			await settleQuietly(id);
 			return ok(
 				order.paymentStatus === 'paid' && order.paymentMethod === 'stripe'
 					? `#${order.number} cancelled. It was paid by card: refund it from the order page.`
@@ -53,6 +55,7 @@ export async function handleOrderAction(user: SessionUser, fd: FormData): Promis
 				.returning();
 			if (!row) return fail(`#${order.number} is already paid.`);
 			await audit(user, 'order.paid', 'order', id, { method, number: order.number, totalCents: order.totalCents });
+			await settleQuietly(id);
 			return ok(`#${order.number} marked paid (${method}).`);
 		}
 		case 'refund': {
@@ -69,6 +72,7 @@ export async function handleOrderAction(user: SessionUser, fd: FormData): Promis
 			}
 			await db.update(orders).set({ paymentStatus: 'refunded', status: order.status === 'completed' ? 'completed' : 'cancelled' }).where(eq(orders.id, id));
 			await audit(user, 'order.refund', 'order', id, { number: order.number, totalCents: order.totalCents, method: order.paymentMethod });
+			await settleQuietly(id);
 			return ok(
 				order.paymentMethod === 'stripe'
 					? `#${order.number} refunded to the customer’s card.`

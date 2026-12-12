@@ -10,6 +10,7 @@ import { BETTER_AUTH_SECRET, PUBLIC_APP_URL } from 'astro:env/server';
 import { getDb } from './db';
 import { sendEmail } from './email';
 import { passwordResetEmail } from './email-templates';
+import { awardSignupBonus } from './rewards';
 
 if (!BETTER_AUTH_SECRET && !import.meta.env.DEV) throw new Error('BETTER_AUTH_SECRET is not set');
 
@@ -26,6 +27,16 @@ export const auth = betterAuth({
 	user: {
 		additionalFields: {
 			role: { type: 'string', required: false, defaultValue: 'customer', input: false },
+		},
+	},
+	databaseHooks: {
+		user: {
+			create: {
+				// Welcome points, if the rewards programme gives them. Never blocks the sign-up.
+				async after(created) {
+					await awardSignupBonus(created.id).catch((err) => console.error('signup bonus failed', err));
+				},
+			},
 		},
 	},
 	emailAndPassword: {

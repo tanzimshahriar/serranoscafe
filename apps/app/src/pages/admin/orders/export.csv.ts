@@ -6,7 +6,7 @@
  *   kind=items   one row per item ordered (name and price as they were at the time)
  *
  * Amounts are dollars with two decimals; times are Melbourne local. Cells are escaped against
- * spreadsheet formula injection. Every export is written to the activity log.
+ * spreadsheet formula injection. Every export is recorded in the audit log.
  */
 import type { APIRoute } from 'astro';
 import { and, asc, eq, gte, lte, sql } from 'drizzle-orm';
@@ -57,7 +57,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
 		const itemCount = new Map(counts.map((c) => [c.id, Number(c.qty)]));
 		count = rows.length;
 		csv = toCsv(
-			['date', 'number', 'placed', 'type', 'table', 'source', 'status', 'payment_status', 'payment_method', 'customer_name', 'customer_phone', 'customer_email', 'items', 'subtotal', 'total', 'paid_at', 'completed_at', 'notes', 'order_id'],
+			['date', 'number', 'placed', 'type', 'table', 'source', 'status', 'payment_status', 'payment_method', 'customer_name', 'customer_phone', 'customer_email', 'items', 'subtotal', 'discount', 'discount_for', 'total', 'paid_at', 'completed_at', 'notes', 'order_id'],
 			rows.map((o) => [
 				o.serviceDate,
 				o.number,
@@ -73,6 +73,8 @@ export const GET: APIRoute = async ({ url, locals }) => {
 				o.customerEmail,
 				itemCount.get(o.id) ?? 0,
 				dollars(o.subtotalCents),
+				dollars(o.discountCents),
+				o.discountLabel,
 				dollars(o.totalCents),
 				local(o.paidAt),
 				local(o.completedAt),

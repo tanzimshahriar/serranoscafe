@@ -1,0 +1,131 @@
+---
+/** Customer accounts: who signs up, how often they order, what they spend and the points they hold. */
+import { and, desc, eq, like, or, sql } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import { orders, pointsLedger, user as users } from '@serranos/db/schema';
+import { formatMoney } from '@serranos/db/money';
+import { getDb } from '../../../lib/db';
+import { shortDay, when } from '../../../lib/time';
+
+const LIMIT = 200;
+const q = (Astro.url.searchParams.get('q') ?? '').trim().slice(0, 80);
+const sortKey = Astro.url.searchParams.get('sort') ?? 'recent';
+const db = getDb();
+
+const orderStats = db
+	.select({
+		userId: orders.userId,
+		n: sql<number>`count(*)`.as('n'),
+		spent: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.totalCents} end), 0)`.as('spent'),
+		last: sql<number>`max(${orders.createdAt})`.as('last'),
+	})
+	.from(orders)
+	.where(sql`${orders.userId} is not null and ${orders.status} != 'cancelled'`)
+	.groupBy(orders.userId)
+	.as('os');
+const points = db
+	.select({ userId: pointsLedger.userId, points: sql<number>`sum(${pointsLedger.delta})`.as('points') })
+	.from(pointsLedger)
+	.groupBy(pointsLedger.userId)
+	.as('pts');
+
+const term = `%${q.replace(/[%_]/g, '')}%`;
+const sorts = {
+	recent: desc(sql`coalesce(${orderStats.last}, 0)`),
+	spent: desc(sql`coalesce(${orderStats.spent}, 0)`),
+	points: desc(sql`coalesce(${points.points}, 0)`),
+	joined: desc(users.createdAt),
+} as const;
+const rows = await db
+	.select({
+		id: users.id,
+		name: users.name,
+		email: users.email,
+		joined: users.createdAt,
+		n: orderStats.n,
+		spent: orderStats.spent,
+		last: orderStats.last,
+		points: points.points,
+	})
+	.from(users)
+	.leftJoin(orderStats, eq(orderStats.userId, users.id))
+	.leftJoin(points, eq(points.userId, users.id))
+	.where(and(eq(users.role, 'customer'), q ? or(like(users.name, term), like(users.email, term)) : undefined))
+	.orderBy(sorts[sortKey as keyof typeof sorts] ?? sorts.recent, desc(users.createdAt))
+	.limit(LIMIT + 1);
+const more = rows.length > LIMIT;
+const shown = rows.slice(0, LIMIT);
+const sortLinks = [
+	['recent', 'Last order'],
+	['spent', 'Spent'],
+	['points', 'Points'],
+	['joined', 'Newest'],
+] as const;
+const href = (sort: string) => `?${new URLSearchParams({ ...(q && { q }), sort })}`;
+---
+
+<Admin title="Customers" eyebrow="Accounts that order with us">
+	<form method="get" class="filters">
+		<label class="field filters__q"><span>Search</span><input name="q" value={q} placeholder="Name or email" maxlength="80" /></label>
+		<input type="hidden" name="sort" value={sortKey} />
+		<button class="btn btn--sm" type="submit">Search</button>
+		<nav class="cluster presets" aria-label="Sort by">
+			{sortLinks.map(([key, label]) => <a class="pill pill--line" href={href(key)} aria-current={sortKey === key ? 'true' : undefined}>{label}</a>)}
+		</nav>
+	</form>
+
+	<div class="table-wrap">
+		{
+			shown.length === 0 ? (
+				<p class="empty"><strong>{q ? 'No one matches.' : 'No customer accounts yet.'}</strong>{q ? 'Try part of their name or email.' : 'Customers appear here when they sign up in the app.'}</p>
+			) : (
+				<table class="data">
+					<thead>
+						<tr><th>Customer</th><th>Joined</th><th class="right">Orders</th><th class="right">Spent</th><th>Last order</th><th class="right">Points</th></tr>
+					</thead>
+					<tbody>
+						{shown.map((c) => (
+							<tr>
+								<td>
+									<a class="link" href={`/admin/customers/${c.id}`}>{c.name}</a>
+									<div class="small muted">{c.email}</div>
+								</td>
+								<td class="small num">{shortDay(c.joined)}</td>
+								<td class="right num">{Number(c.n ?? 0)}</td>
+								<td class="right num">{formatMoney(Number(c.spent ?? 0))}</td>
+								<td class="small num">{c.last ? when(new Date(Number(c.last))) : '—'}</td>
+								<td class="right num">{Number(c.points ?? 0).toLocaleString('en-AU')}</td>
+							</tr>
+						))}
+					</tbody>
+				</table>
+			)
+		}
+	</div>
+	{more && <p class="small muted">Showing {LIMIT}. Search to find someone in particular.</p>}
+</Admin>
+
+<style>
+	.filters {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: end;
+		gap: 14px;
+		margin-bottom: 20px;
+	}
+
+	.filters__q {
+		flex: 1 1 220px;
+	}
+
+	.presets {
+		flex-basis: 100%;
+		gap: 6px;
+	}
+
+	.presets a[aria-current] {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--paper);
+	}
+</style>

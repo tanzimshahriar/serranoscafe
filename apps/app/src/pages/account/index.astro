@@ -4,11 +4,14 @@ import Shop from '../../layouts/Shop.astro';
 import Flash from '../../components/Flash.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import OrderList from '../../components/OrderList.astro';
+import { formatMoney } from '@serranos/db/money';
 import { orders, subscribers } from '@serranos/db/schema';
 import { getDb } from '../../lib/db';
 import { auth, forwardCookies, isStaff } from '../../lib/auth';
 import { afterPost, fail, ok, readFlash, str, type Flash as FlashT } from '../../lib/http';
 import { requestSubscription, unsubscribe } from '../../lib/newsletter';
+import { canCollectPoints, pointsHistory, REASON_LABEL, rewardsSummary } from '../../lib/rewards';
+import { when } from '../../lib/time';
 
 const user = Astro.locals.user;
 if (!user) return Astro.redirect('/login?next=/account', 303);
@@ -52,10 +55,13 @@ if (Astro.request.method === 'POST') {
 	if (res) return res;
 }
 
-const [history, [sub]] = await Promise.all([
+const [history, [sub], rewards, points] = await Promise.all([
 	db.select().from(orders).where(eq(orders.userId, user.id)).orderBy(desc(orders.createdAt)).limit(20),
 	db.select({ status: subscribers.status }).from(subscribers).where(eq(subscribers.email, user.email)),
+	rewardsSummary(user),
+	canCollectPoints(user) ? pointsHistory(user.id, 10) : Promise.resolve([]),
 ]);
+const nextReward = rewards.enabled ? rewards.rewards.find((r) => !r.affordable) : undefined;
 const subStatus = sub?.status ?? null;
 ---
 
@@ -85,6 +91,49 @@ const subStatus = sub?.status ?? null;
 			</section>
 
 			<div class="stack">
+				{rewards.enabled && rewards.member && (
+					<section class="card stack points" aria-labelledby="points-h">
+						<div class="spread">
+							<h2 id="points-h">Rewards</h2>
+							<span class="label">{rewards.pointsPerDollar} point{rewards.pointsPerDollar === 1 ? '' : 's'} per $1</span>
+						</div>
+						<p class="points__n num">{rewards.points.toLocaleString('en-AU')}<small> points</small></p>
+						{rewards.rewards.length > 0 ? (
+							<ul class="points__list">
+								{rewards.rewards.map((r) => (
+									<li>
+										<div class="spread">
+											<strong>{r.name}</strong>
+											<span class="small num">{r.pointsCost} pts</span>
+										</div>
+										{r.description && <p class="small muted">{r.description}</p>}
+										<div class="points__bar" role="img" aria-label={r.affordable ? 'Ready to use' : `${r.pointsCost - rewards.points} points to go`}>
+											<span style={`width:${Math.min(100, Math.round((rewards.points / r.pointsCost) * 100))}%`} />
+										</div>
+										<p class="small muted">{r.affordable ? 'Ready: choose it in the cart.' : `${r.pointsCost - rewards.points} points to go`}</p>
+									</li>
+								))}
+							</ul>
+						) : (
+							<p class="small muted">Keep collecting: rewards are on their way.</p>
+						)}
+						{nextReward && <p class="small muted">About {formatMoney(Math.ceil(((nextReward.pointsCost - rewards.points) / rewards.pointsPerDollar) * 100))} more to spend for {nextReward.name}.</p>}
+						{points.length > 0 && (
+							<details>
+								<summary class="small">Points history</summary>
+								<ul class="points__history">
+									{points.map((h) => (
+										<li class="spread small">
+											<span>{REASON_LABEL[h.reason]}{h.orderNumber !== null ? ` · order #${h.orderNumber}` : ''}{h.note ? ` · ${h.note}` : ''} <span class="muted">{when(h.createdAt)}</span></span>
+											<span class="num">{h.delta > 0 ? `+${h.delta}` : h.delta}</span>
+										</li>
+									))}
+								</ul>
+							</details>
+						)}
+					</section>
+				)}
+
 				<section class="card stack" id="newsletter" data-region aria-labelledby="news-h">
 					<h2 id="news-h">Newsletter</h2>
 					{
@@ -151,6 +200,50 @@ const subStatus = sub?.status ?? null;
 
 	.account__eyebrow {
 		color: var(--timber-text);
+	}
+
+	.points__n {
+		font-family: var(--font-display);
+		font-size: var(--step-3, 2.4rem);
+		line-height: 1;
+		letter-spacing: -0.02em;
+	}
+
+	.points__n small {
+		font-family: var(--font-body, inherit);
+		font-size: 1rem;
+		letter-spacing: 0;
+		color: var(--muted);
+	}
+
+	.points__list {
+		display: grid;
+		gap: 16px;
+	}
+
+	.points__list li {
+		display: grid;
+		gap: 6px;
+	}
+
+	.points__bar {
+		height: 6px;
+		border-radius: 99px;
+		background: var(--paper-2);
+		overflow: hidden;
+	}
+
+	.points__bar span {
+		display: block;
+		height: 100%;
+		border-radius: inherit;
+		background: var(--timber, var(--ink));
+	}
+
+	.points__history {
+		display: grid;
+		gap: 8px;
+		margin-top: 10px;
 	}
 
 	.account__grid {

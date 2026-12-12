@@ -16,6 +16,7 @@ import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { orders } from '@serranos/db/schema';
 import { getDb } from './db';
 import type { SessionUser } from './auth';
+import { settleQuietly } from './rewards';
 
 const PROD = !import.meta.env.DEV;
 /** `__Host-` pins the cookie to this exact host over HTTPS, with no Domain and Path=/. */
@@ -63,5 +64,7 @@ export async function claimDeviceOrders(user: SessionUser, cookies: AstroCookies
 			),
 		)
 		.returning({ id: orders.id });
+	// Paid orders the guest just brought into their account earn their points now.
+	for (const r of rows) await settleQuietly(r.id);
 	return rows.length;
 }

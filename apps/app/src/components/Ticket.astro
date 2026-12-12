@@ -50,7 +50,7 @@ const unpaid = order.paymentStatus !== 'paid';
 
 	<footer class="ticket__foot">
 		<div class="spread">
-			<span class:list={['pill', unpaid ? 'pill--danger' : 'pill--ok']}>{unpaid ? 'Unpaid' : order.paymentMethod === 'stripe' ? 'Paid online' : `Paid ${order.paymentMethod}`}</span>
+			<span class:list={['pill', unpaid ? 'pill--danger' : 'pill--ok']}>{unpaid ? 'Unpaid' : order.paymentMethod === 'stripe' ? 'Paid online' : order.paymentMethod === 'reward' ? 'Covered by reward' : `Paid ${order.paymentMethod}`}</span>
 			<span class="num">{formatMoney(order.totalCents)}</span>
 		</div>
 		<div class="ticket__actions">
