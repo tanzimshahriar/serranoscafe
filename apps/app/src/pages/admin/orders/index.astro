@@ -1,21 +1,29 @@
 ---
-/** Every order, newest first: by day, with search by number, name or phone. */
-import { and, desc, eq, like, or, sql } from 'drizzle-orm';
+/**
+ * Order history: every order ever placed, newest first, for any day or date range, with search by
+ * number, name or phone. Orders are never deleted, so this is the permanent record; admins can
+ * export it (orders or individual items) as CSV for spreadsheets.
+ */
+import { and, desc, eq, gte, like, lte, or, sql } from 'drizzle-orm';
 import Admin from '../../../layouts/Admin.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import { orders, ORDER_STATUSES, type OrderStatus } from '@serranos/db/schema';
 import { formatMoney } from '@serranos/db/money';
 import { getDb } from '../../../lib/db';
+import { isAdmin } from '../../../lib/auth';
 import { STATUS_LABEL } from '../../../lib/orders';
-import { addDays, clock, serviceDate } from '../../../lib/time';
+import { clock } from '../../../lib/time';
+import { dayShort, presets, rangeLabel, readRange, shift, type DateRange } from '../../../lib/range';
 
+const LIMIT = 500;
 const params = Astro.url.searchParams;
-const today = serviceDate();
-const date = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') ?? '') ? params.get('date')! : today;
+const range = readRange(params, 1);
 const q = (params.get('q') ?? '').trim().slice(0, 60);
 const status = ORDER_STATUSES.includes(params.get('status') as OrderStatus) ? (params.get('status') as OrderStatus) : null;
+const admin = isAdmin(Astro.locals.user!);
 
-const filters = [eq(orders.serviceDate, date)];
+const inRange = [gte(orders.serviceDate, range.from), lte(orders.serviceDate, range.to)];
+const filters = [...inRange];
 if (status) filters.push(eq(orders.status, status));
 if (q) {
 	const n = Number(q.replace('#', ''));
@@ -25,26 +33,56 @@ if (q) {
 
 const db = getDb();
 const [rows, [totals]] = await Promise.all([
-	db.select().from(orders).where(and(...filters)).orderBy(desc(orders.createdAt)).limit(300),
+	db
+		.select()
+		.from(orders)
+		.where(and(...filters))
+		.orderBy(desc(orders.createdAt))
+		.limit(LIMIT + 1),
 	db
 		.select({
 			n: sql<number>`count(*)`,
 			paid: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.totalCents} else 0 end), 0)`,
 			unpaid: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'unpaid' and ${orders.status} not in ('cancelled', 'pending_payment') then ${orders.totalCents} else 0 end), 0)`,
+			refunded: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'refunded' then ${orders.totalCents} else 0 end), 0)`,
 		})
 		.from(orders)
-		.where(eq(orders.serviceDate, date)),
+		.where(and(...inRange)),
 ]);
-const dayLabel = new Date(`${date}T12:00:00Z`).toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-const link = (d: string) => `?date=${d}${q ? `&q=${encodeURIComponent(q)}` : ''}${status ? `&status=${status}` : ''}`;
+const more = rows.length > LIMIT;
+const shown = rows.slice(0, LIMIT);
+const multiDay = range.days > 1;
+
+const qs = (r: Pick<DateRange, 'from' | 'to'>, extra: Record<string, string> = {}) => {
+	const p = new URLSearchParams({ from: r.from, to: r.to, ...extra });
+	if (q && !('kind' in extra)) p.set('q', q);
+	if (status && !('kind' in extra)) p.set('status', status);
+	return `?${p}`;
+};
+const prev = shift(range, -1)!;
+const next = shift(range, 1);
 ---
 
-<Admin title="Order history" eyebrow={dayLabel} refresh>
+<Admin title="Order history" eyebrow={rangeLabel(range)} refresh wide>
+	{
+		admin && (
+			<div slot="actions" class="cluster">
+				<a class="btn btn--sm btn--ghost" href={`/admin/orders/export.csv${qs(range, { kind: 'orders' })}`} download>
+					<Icon name="arrow-down" /> Orders CSV
+				</a>
+				<a class="btn btn--sm btn--ghost" href={`/admin/orders/export.csv${qs(range, { kind: 'items' })}`} download>
+					<Icon name="arrow-down" /> Items CSV
+				</a>
+			</div>
+		)
+	}
+
 	<form class="filters card card--flat" method="get">
 		<div class="cluster">
-			<a class="icon-btn" href={link(addDays(date, -1))} aria-label="Previous day"><Icon name="arrow-left" /></a>
-			<label class="field"><span>Day</span><input type="date" name="date" value={date} max={today} /></label>
-			{date !== today && <a class="icon-btn" href={link(addDays(date, 1))} aria-label="Next day"><Icon name="arrow" /></a>}
+			<a class="icon-btn" href={qs(prev)} aria-label="Earlier"><Icon name="arrow-left" /></a>
+			<label class="field"><span>From</span><input type="date" name="from" value={range.from} max={range.to} /></label>
+			<label class="field"><span>To</span><input type="date" name="to" value={range.to} /></label>
+			{next && <a class="icon-btn" href={qs(next)} aria-label="Later"><Icon name="arrow" /></a>}
 		</div>
 		<label class="field filters__q"><span>Search</span><input type="search" name="q" value={q} placeholder="#12, name or phone" /></label>
 		<label class="field">
@@ -55,29 +93,38 @@ const link = (d: string) => `?date=${d}${q ? `&q=${encodeURIComponent(q)}` : ''}
 			</select>
 		</label>
 		<button class="btn btn--sm" type="submit">Show</button>
+		<nav class="cluster presets" aria-label="Quick ranges">
+			{presets().map((p) => (
+				<a class="pill pill--line" href={qs(p)} aria-current={p.from === range.from && p.to === range.to ? 'true' : undefined}>
+					{p.label}
+				</a>
+			))}
+		</nav>
 	</form>
 
 	<div id="history" data-region class="stack">
 		<div class="cluster">
-			<span class="pill pill--line">{totals?.n ?? 0} orders</span>
+			<span class="pill pill--line">{Number(totals?.n ?? 0)} orders</span>
 			<span class="pill pill--ok">Paid {formatMoney(Number(totals?.paid ?? 0))}</span>
 			{Number(totals?.unpaid) > 0 && <span class="pill pill--danger">Unpaid {formatMoney(Number(totals?.unpaid))}</span>}
+			{Number(totals?.refunded) > 0 && <span class="pill pill--line">Refunded {formatMoney(Number(totals?.refunded))}</span>}
+			{admin && <a class="link small" href={`/admin/reports${qs(range)}`}>See the report for these dates</a>}
 		</div>
 		<div class="table-wrap">
 			{
-				rows.length === 0 ? (
-					<p class="empty"><strong>No orders.</strong>Nothing matches for this day.</p>
+				shown.length === 0 ? (
+					<p class="empty"><strong>No orders.</strong>Nothing matches for these dates.</p>
 				) : (
 					<table class="data">
 						<thead>
-							<tr><th>#</th><th>Time</th><th>Where</th><th>Customer</th><th>Status</th><th>Payment</th><th class="right">Total</th></tr>
+							<tr><th>#</th><th>{multiDay ? 'When' : 'Time'}</th><th>Where</th><th>Customer</th><th>Status</th><th>Payment</th><th class="right">Total</th></tr>
 						</thead>
 						<tbody>
-							{rows.map((o) => (
+							{shown.map((o) => (
 								<tr>
 									<td><a class="link num" href={`/admin/orders/${o.id}`}>#{o.number}</a></td>
-									<td class="num small">{clock(o.createdAt)}</td>
-									<td>{o.type === 'dine_in' ? `Table ${o.tableLabel}` : 'Pickup'}</td>
+									<td class="num small">{multiDay ? `${dayShort(o.serviceDate)}, ${clock(o.createdAt)}` : clock(o.createdAt)}</td>
+									<td>{o.type === 'dine_in' ? `Table ${o.tableLabel}` : 'Takeaway'}</td>
 									<td>{o.customerName}</td>
 									<td><span class="pill pill--line">{STATUS_LABEL[o.status]}</span></td>
 									<td>
@@ -93,6 +140,7 @@ const link = (d: string) => `?date=${d}${q ? `&q=${encodeURIComponent(q)}` : ''}
 				)
 			}
 		</div>
+		{more && <p class="small muted">Showing the latest {LIMIT}. Narrow the dates or search{admin ? ', or export the CSV for everything' : ''}.</p>}
 	</div>
 </Admin>
 
@@ -107,5 +155,16 @@ const link = (d: string) => `?date=${d}${q ? `&q=${encodeURIComponent(q)}` : ''}
 
 	.filters__q {
 		flex: 1 1 220px;
+	}
+
+	.presets {
+		flex-basis: 100%;
+		gap: 6px;
+	}
+
+	.presets a[aria-current] {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--paper);
 	}
 </style>

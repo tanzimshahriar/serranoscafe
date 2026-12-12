@@ -5,11 +5,11 @@
  */
 import type { APIRoute } from 'astro';
 import { eq } from 'drizzle-orm';
-import { orders, stripeEvents } from '@serranos/db/schema';
+import { stripeEvents } from '@serranos/db/schema';
 import { STRIPE_WEBHOOK_SECRET } from 'astro:env/server';
 import { getDb } from '../../../lib/db';
 import { cryptoProvider, getStripe } from '../../../lib/stripe';
-import { expireCheckout, markPaidFromStripe } from '../../../lib/orders';
+import { expireCheckout, markPaidFromStripe, markRefundedFromStripe } from '../../../lib/orders';
 
 export const POST: APIRoute = async ({ request }) => {
 	if (!STRIPE_WEBHOOK_SECRET) return new Response('Webhook not configured', { status: 503 });
@@ -40,9 +40,7 @@ export const POST: APIRoute = async ({ request }) => {
 			case 'charge.refunded': {
 				const charge = event.data.object;
 				const pi = typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
-				if (pi && charge.refunded) {
-					await db.update(orders).set({ paymentStatus: 'refunded' }).where(eq(orders.stripePaymentIntentId, pi));
-				}
+				if (pi && charge.refunded) await markRefundedFromStripe(pi);
 				break;
 			}
 		}

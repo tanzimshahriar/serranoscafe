@@ -1,6 +1,8 @@
 ---
 /**
- * The customer ordering screen, shared by pickup (/) and table QR (/t/[token]) ordering.
+ * The customer ordering screen, shared by pickup (/pickup), table QR (/t/[token]) and picked-table
+ * (/table?n=…) ordering. A QR table may pay at the counter; a picked table pays up front, because
+ * anyone can pick a table number from home.
  * Server-rendered menu; the cart lives in the browser (src/scripts/cart.ts) and only talks to
  * the server once, at checkout.
  */
@@ -13,21 +15,26 @@ import type { OrderingSettings } from '../lib/settings';
 interface Props {
 	menu: MenuSectionWithItems[];
 	ordering: OrderingSettings;
-	table: { label: string; token: string } | null;
+	/** `token`: came from the table's QR code. `id`: picked from the list. */
+	table: { label: string; token: string } | { label: string; id: string } | null;
 	stripeReady: boolean;
 }
 
 const { menu, ordering, table, stripeReady } = Astro.props;
 const mode = table ? 'dine_in' : 'pickup';
+const viaQr = table !== null && 'token' in table;
+/** Only a scanned table gets the choice of paying at the counter. */
+const canPayLater = viaQr;
 const open = ordering.enabled && (table ? ordering.tableEnabled : ordering.pickupEnabled);
 const pad = (n: number) => String(n).padStart(2, '0');
 const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 ---
 
-<div class="om" data-order-menu data-mode={mode} data-table={table?.token} data-open={String(open)}>
+<div class="om" data-order-menu data-mode={mode} data-open={String(open)}>
 	<section class="om__hero">
 		<p class="label om__eyebrow">
-			{table ? <>Table {table.label} · dine in</> : <>Pickup · ready in about {ordering.pickupMinutes} min</>}
+			{table ? <>Table {table.label} · dine in</> : <>Takeaway · ready in about {ordering.pickupMinutes} min</>}
+			<a class="om__change" href="/">Change</a>
 		</p>
 		<h1 class="om__title">
 			<span>Order</span>
@@ -38,9 +45,11 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 		</h1>
 		<p class="om__lede muted">
 			{
-				table
-					? 'Pick what you like, send it to the kitchen, and we’ll bring it over. Pay now by card or at the counter.'
-					: 'Order and pay here, then walk in and grab it from the counter. 100% halal, always.'
+				!table
+					? 'Order and pay here, then walk in and grab it from the counter. 100% halal, always.'
+					: canPayLater
+						? 'Pick what you like, send it to the kitchen, and we’ll bring it over. Pay now by card or at the counter.'
+						: 'Pick what you like, pay by card, and we’ll bring it over. Want to pay at the counter instead? Scan the QR code on your table.'
 			}
 		</p>
 		{
@@ -151,7 +160,7 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 					<form class="cart__form" method="post" action="/checkout" data-checkout novalidate>
 						<header class="cart__head">
 							<div>
-								<p class="label">{table ? `Table ${table.label}` : 'Pickup'}</p>
+								<p class="label">{table ? `Table ${table.label}` : 'Takeaway'}</p>
 								<h2 id="cart-title">Your order</h2>
 							</div>
 							<button type="button" class="icon-btn" data-cart-close aria-label="Close">
@@ -181,7 +190,7 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 									<textarea name="notes" maxlength="500" rows="2" placeholder="Allergies, no onion, extra hot…" />
 								</label>
 
-								{table ? (
+								{canPayLater ? (
 									<fieldset class="field">
 										<legend>Payment</legend>
 										<div class="stack" style="--gap:8px">
@@ -216,12 +225,12 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 							</div>
 							<input type="hidden" name="cart" data-cart-input />
 							<input type="hidden" name="type" value={mode} />
-							{table && <input type="hidden" name="table" value={table.token} />}
+							{table && ('token' in table ? <input type="hidden" name="table" value={table.token} /> : <input type="hidden" name="tableId" value={table.id} />)}
 							<button class="btn btn--block cart__submit" type="submit" data-cart-submit>
-								<span data-submit-label>{table ? 'Send to the kitchen' : 'Pay'}</span>
+								<span data-submit-label>{canPayLater ? 'Send to the kitchen' : 'Pay'}</span>
 								<Icon name="arrow" />
 							</button>
-							{!table && !stripeReady && <p class="small muted">Online payment isn’t set up yet.</p>}
+							{!canPayLater && !stripeReady && <p class="small muted">Online payment isn’t set up yet.</p>}
 						</footer>
 					</form>
 				</dialog>
@@ -250,6 +259,17 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 	}
 
 	.om__eyebrow {
+		color: var(--timber-text);
+	}
+
+	.om__change {
+		margin-left: 0.8em;
+		color: var(--fg);
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+
+	.om__change:hover {
 		color: var(--timber-text);
 	}
 

@@ -1,0 +1,20 @@
+---
+/** Takeaway: order ahead, pay online, collect at the counter. */
+import Shop from '../layouts/Shop.astro';
+import OrderMenu from '../components/OrderMenu.astro';
+import { cacheMenuPage, loadMenu } from '../lib/menu';
+import { getSetting } from '../lib/settings';
+import { stripeConfigured } from '../lib/stripe';
+
+const [menu, ordering] = await Promise.all([loadMenu(), getSetting('ordering')]);
+cacheMenuPage(Astro.response.headers);
+---
+
+<Shop
+	title="Order takeaway · Serranos Cafe, Tarneit"
+	description="Order Serranos Cafe for pickup: halal brunch, burgers and specialty coffee, ready at the counter in Tarneit."
+	context="Takeaway"
+	index
+>
+	<OrderMenu menu={menu} ordering={ordering} table={null} stripeReady={stripeConfigured()} />
+</Shop>

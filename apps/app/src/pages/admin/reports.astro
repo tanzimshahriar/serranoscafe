@@ -1,0 +1,371 @@
+---
+/**
+ * Reports: what sold, when, and how it was paid, for any date range. Admin-only (middleware).
+ * Read-only aggregates over the order history; nothing here polls or writes. An "order" counts
+ * once it reached the kitchen: abandoned card checkouts and cancelled orders are left out of
+ * every figure except the cancelled count. Revenue is money actually taken (paid, not refunded).
+ */
+import { and, desc, eq, gte, lte, notInArray, sql } from 'drizzle-orm';
+import Admin from '../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { orderItems, orders } from '@serranos/db/schema';
+import { formatMoney } from '@serranos/db/money';
+import { getDb } from '../../lib/db';
+import { TIMEZONE } from '../../lib/time';
+import { dayShort, presets, rangeLabel, readRange, shift, type DateRange } from '../../lib/range';
+
+const range = readRange(Astro.url.searchParams, 7);
+const db = getDb();
+const inRange = and(gte(orders.serviceDate, range.from), lte(orders.serviceDate, range.to));
+const counted = and(inRange, notInArray(orders.status, ['pending_payment', 'cancelled']));
+const paidSum = sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.totalCents} else 0 end), 0)`;
+
+const [[summary], [items], byDay, byType, bySource, byMethod, topItems, stamps] = await Promise.all([
+	db
+		.select({
+			orders: sql<number>`count(case when ${orders.status} not in ('pending_payment', 'cancelled') then 1 end)`,
+			paidOrders: sql<number>`count(case when ${orders.paymentStatus} = 'paid' then 1 end)`,
+			revenue: paidSum,
+			unpaid: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'unpaid' and ${orders.status} not in ('pending_payment', 'cancelled') then ${orders.totalCents} else 0 end), 0)`,
+			refunded: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'refunded' then ${orders.totalCents} else 0 end), 0)`,
+			cancelled: sql<number>`count(case when ${orders.status} = 'cancelled' then 1 end)`,
+		})
+		.from(orders)
+		.where(inRange),
+	db
+		.select({ qty: sql<number>`coalesce(sum(${orderItems.quantity}), 0)` })
+		.from(orderItems)
+		.innerJoin(orders, eq(orderItems.orderId, orders.id))
+		.where(counted),
+	db
+		.select({ day: orders.serviceDate, n: sql<number>`count(*)`, revenue: paidSum })
+		.from(orders)
+		.where(counted)
+		.groupBy(orders.serviceDate)
+		.orderBy(orders.serviceDate),
+	db.select({ key: orders.type, n: sql<number>`count(*)`, revenue: paidSum }).from(orders).where(counted).groupBy(orders.type),
+	db.select({ key: orders.source, n: sql<number>`count(*)`, revenue: paidSum }).from(orders).where(counted).groupBy(orders.source),
+	db
+		.select({ key: orders.paymentMethod, n: sql<number>`count(*)`, revenue: sql<number>`sum(${orders.totalCents})` })
+		.from(orders)
+		.where(and(inRange, eq(orders.paymentStatus, 'paid')))
+		.groupBy(orders.paymentMethod),
+	db
+		.select({ name: orderItems.name, qty: sql<number>`sum(${orderItems.quantity})`, revenue: sql<number>`sum(${orderItems.lineTotalCents})` })
+		.from(orderItems)
+		.innerJoin(orders, eq(orderItems.orderId, orders.id))
+		.where(counted)
+		.groupBy(orderItems.name)
+		.orderBy(desc(sql`sum(${orderItems.quantity})`), orderItems.name)
+		.limit(15),
+	db.select({ at: orders.createdAt }).from(orders).where(counted),
+]);
+
+const num = (v: unknown) => Number(v ?? 0);
+const totalOrders = num(summary?.orders);
+const revenue = num(summary?.revenue);
+const average = num(summary?.paidOrders) ? Math.round(revenue / num(summary?.paidOrders)) : 0;
+
+/* Hour of day and weekday, in Melbourne time (SQLite can't do DST-aware time zones). */
+const hourFmt = new Intl.DateTimeFormat('en-AU', { timeZone: TIMEZONE, hour: 'numeric', hourCycle: 'h23' });
+const hours = new Map<number, number>();
+for (const { at } of stamps) {
+	const h = Number(hourFmt.format(at));
+	hours.set(h, (hours.get(h) ?? 0) + 1);
+}
+const hourKeys = [...hours.keys()];
+const hourRows =
+	hourKeys.length === 0
+		? []
+		: Array.from({ length: Math.max(...hourKeys) - Math.min(...hourKeys) + 1 }, (_, i) => {
+				const h = Math.min(...hourKeys) + i;
+				return { label: `${h % 12 || 12}${h < 12 ? 'am' : 'pm'}`, n: hours.get(h) ?? 0 };
+			});
+
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const weekday = WEEKDAYS.map((label) => ({ label, n: 0, revenue: 0, days: 0 }));
+for (const d of byDay) {
+	const w = (new Date(`${d.day}T12:00:00Z`).getUTCDay() + 6) % 7;
+	weekday[w].n += num(d.n);
+	weekday[w].revenue += num(d.revenue);
+	weekday[w].days += 1;
+}
+
+/* Up to two months: one bar per day. Longer: one per month. */
+const daily = range.days <= 62;
+const periods = daily
+	? byDay.map((d) => ({ label: dayShort(d.day), n: num(d.n), revenue: num(d.revenue) }))
+	: [
+			...byDay
+				.reduce((m, d) => {
+					const key = d.day.slice(0, 7);
+					const cur = m.get(key) ?? { label: new Date(`${key}-15T12:00:00Z`).toLocaleDateString('en-AU', { month: 'short', year: 'numeric', timeZone: 'UTC' }), n: 0, revenue: 0 };
+					cur.n += num(d.n);
+					cur.revenue += num(d.revenue);
+					return m.set(key, cur);
+				}, new Map<string, { label: string; n: number; revenue: number }>())
+				.values(),
+		];
+
+const pct = (v: number, max: number) => (max > 0 && v > 0 ? `${Math.max(2, Math.round((v / max) * 100))}%` : '0%');
+const maxOf = (xs: number[]) => Math.max(0, ...xs);
+
+const TYPE_LABEL: Record<string, string> = { dine_in: 'Dine-in', pickup: 'Takeaway' };
+const SOURCE_LABEL: Record<string, string> = { online: 'Online', table: 'Table QR', staff: 'Staff (counter)' };
+const METHOD_LABEL: Record<string, string> = { stripe: 'Online card', card: 'Card at counter', cash: 'Cash', counter: 'At counter' };
+
+const qs = (r: Pick<DateRange, 'from' | 'to'>, extra: Record<string, string> = {}) => `?${new URLSearchParams({ from: r.from, to: r.to, ...extra })}`;
+const prev = shift(range, -1)!;
+const next = shift(range, 1);
+---
+
+<Admin title="Reports" eyebrow={rangeLabel(range)} refresh wide>
+	<div slot="actions" class="cluster">
+		<a class="btn btn--sm btn--ghost" href={`/admin/orders${qs(range)}`}><Icon name="clock" /> Orders</a>
+		<a class="btn btn--sm btn--ghost" href={`/admin/orders/export.csv${qs(range, { kind: 'orders' })}`} download><Icon name="arrow-down" /> Orders CSV</a>
+		<a class="btn btn--sm btn--ghost" href={`/admin/orders/export.csv${qs(range, { kind: 'items' })}`} download><Icon name="arrow-down" /> Items CSV</a>
+	</div>
+
+	<form class="filters card card--flat" method="get">
+		<div class="cluster">
+			<a class="icon-btn" href={qs(prev)} aria-label="Earlier"><Icon name="arrow-left" /></a>
+			<label class="field"><span>From</span><input type="date" name="from" value={range.from} max={range.to} /></label>
+			<label class="field"><span>To</span><input type="date" name="to" value={range.to} /></label>
+			{next && <a class="icon-btn" href={qs(next)} aria-label="Later"><Icon name="arrow" /></a>}
+		</div>
+		<button class="btn btn--sm" type="submit">Show</button>
+		<nav class="cluster presets" aria-label="Quick ranges">
+			{presets().map((p) => (
+				<a class="pill pill--line" href={qs(p)} aria-current={p.from === range.from && p.to === range.to ? 'true' : undefined}>
+					{p.label}
+				</a>
+			))}
+		</nav>
+	</form>
+
+	<div id="report" data-region class="stack" style="--gap:20px">
+		<dl class="stats">
+			<div class="stat card">
+				<dt class="label">Revenue</dt>
+				<dd class="num">{formatMoney(revenue)}</dd>
+				<p class="small muted">Paid orders, after refunds</p>
+			</div>
+			<div class="stat card">
+				<dt class="label">Orders</dt>
+				<dd class="num">{totalOrders}</dd>
+				<p class="small muted">{num(summary?.cancelled)} cancelled, not counted</p>
+			</div>
+			<div class="stat card">
+				<dt class="label">Average order</dt>
+				<dd class="num">{formatMoney(average)}</dd>
+				<p class="small muted">Per paid order</p>
+			</div>
+			<div class="stat card">
+				<dt class="label">Items sold</dt>
+				<dd class="num">{num(items?.qty)}</dd>
+				<p class="small muted">{totalOrders ? (num(items?.qty) / totalOrders).toFixed(1) : '0'} per order</p>
+			</div>
+		</dl>
+		{
+			(num(summary?.unpaid) > 0 || num(summary?.refunded) > 0) && (
+				<div class="cluster">
+					{num(summary?.unpaid) > 0 && <span class="pill pill--danger">Still unpaid {formatMoney(num(summary?.unpaid))}</span>}
+					{num(summary?.refunded) > 0 && <span class="pill pill--line">Refunded {formatMoney(num(summary?.refunded))}</span>}
+				</div>
+			)
+		}
+
+		{
+			totalOrders === 0 ? (
+				<p class="empty card"><strong>No orders in these dates.</strong>Pick a wider range above.</p>
+			) : (
+				<div class="grid">
+					<section class="card stack panel panel--wide">
+						<h2>{daily ? 'By day' : 'By month'}</h2>
+						<ul class="bars">
+							{periods.map((p) => {
+								const max = maxOf(periods.map((x) => x.revenue));
+								return (
+									<li>
+										<span class="bars__label small">{p.label}</span>
+										<span class="bars__track"><span class="bars__fill" style={`width:${pct(p.revenue, max)}`} /></span>
+										<span class="bars__value num small">{formatMoney(p.revenue)} <span class="muted">· {p.n}</span></span>
+									</li>
+								);
+							})}
+						</ul>
+						<p class="small muted">Revenue, then number of orders.</p>
+					</section>
+
+					<section class="card stack panel">
+						<h2>Top items</h2>
+						<table class="data">
+							<thead><tr><th>Item</th><th class="right">Sold</th><th class="right">Revenue</th></tr></thead>
+							<tbody>
+								{topItems.map((i) => (
+									<tr>
+										<td>{i.name}</td>
+										<td class="right num">{num(i.qty)}</td>
+										<td class="right num">{formatMoney(num(i.revenue))}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+						<p class="small muted">Full detail in the Items CSV.</p>
+					</section>
+
+					<section class="card stack panel">
+						<h2>Busiest hours</h2>
+						<ul class="bars">
+							{hourRows.map((h) => (
+								<li>
+									<span class="bars__label small num">{h.label}</span>
+									<span class="bars__track"><span class="bars__fill" style={`width:${pct(h.n, maxOf(hourRows.map((x) => x.n)))}`} /></span>
+									<span class="bars__value num small">{h.n}</span>
+								</li>
+							))}
+						</ul>
+						<p class="small muted">Orders placed, Melbourne time.</p>
+					</section>
+
+					<section class="card stack panel">
+						<h2>Day of the week</h2>
+						<ul class="bars">
+							{weekday.map((w) => (
+								<li>
+									<span class="bars__label small">{w.label}</span>
+									<span class="bars__track"><span class="bars__fill" style={`width:${pct(w.n, maxOf(weekday.map((x) => x.n)))}`} /></span>
+									<span class="bars__value num small">{w.n}</span>
+								</li>
+							))}
+						</ul>
+						<p class="small muted">Orders on each weekday, added up across these dates.</p>
+					</section>
+
+					<section class="card stack panel">
+						<h2>How people ordered</h2>
+						<table class="data">
+							<thead><tr><th></th><th class="right">Orders</th><th class="right">Revenue</th></tr></thead>
+							<tbody>
+								{byType.map((r) => (
+									<tr><td>{TYPE_LABEL[r.key] ?? r.key}</td><td class="right num">{num(r.n)}</td><td class="right num">{formatMoney(num(r.revenue))}</td></tr>
+								))}
+								<tr class="sep"><td colspan="3"></td></tr>
+								{bySource.map((r) => (
+									<tr><td>{SOURCE_LABEL[r.key] ?? r.key}</td><td class="right num">{num(r.n)}</td><td class="right num">{formatMoney(num(r.revenue))}</td></tr>
+								))}
+							</tbody>
+						</table>
+					</section>
+
+					<section class="card stack panel">
+						<h2>How people paid</h2>
+						<table class="data">
+							<thead><tr><th></th><th class="right">Orders</th><th class="right">Amount</th></tr></thead>
+							<tbody>
+								{byMethod.map((r) => (
+									<tr><td>{METHOD_LABEL[r.key] ?? r.key}</td><td class="right num">{num(r.n)}</td><td class="right num">{formatMoney(num(r.revenue))}</td></tr>
+								))}
+							</tbody>
+						</table>
+					</section>
+				</div>
+			)
+		}
+	</div>
+</Admin>
+
+<style>
+	.filters {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: end;
+		gap: 14px;
+		margin-bottom: 20px;
+	}
+
+	.presets {
+		flex-basis: 100%;
+		gap: 6px;
+	}
+
+	.presets a[aria-current] {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--paper);
+	}
+
+	.stats {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+		gap: 14px;
+		margin: 0;
+	}
+
+	.stat {
+		display: grid;
+		gap: 4px;
+	}
+
+	.stat dd {
+		margin: 0;
+		font-size: clamp(1.8rem, 1.2rem + 1.6vw, 2.6rem);
+		letter-spacing: -0.03em;
+		line-height: 1.05;
+	}
+
+	.grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+		gap: 20px;
+		align-items: start;
+	}
+
+	.panel--wide {
+		grid-column: 1 / -1;
+	}
+
+	.panel h2 {
+		font-size: 1.3rem;
+		letter-spacing: -0.02em;
+	}
+
+	.bars {
+		display: grid;
+		gap: 6px;
+		padding: 0;
+		margin: 0;
+		list-style: none;
+	}
+
+	.bars li {
+		display: grid;
+		grid-template-columns: 6.5rem minmax(0, 1fr) minmax(5rem, auto);
+		align-items: center;
+		gap: 10px;
+	}
+
+	.bars__track {
+		height: 12px;
+		border-radius: 999px;
+		background: color-mix(in oklab, var(--fg) 6%, transparent);
+		overflow: hidden;
+	}
+
+	.bars__fill {
+		display: block;
+		height: 100%;
+		border-radius: inherit;
+		background: var(--timber);
+	}
+
+	.bars__value {
+		text-align: right;
+		white-space: nowrap;
+	}
+
+	.sep td {
+		padding: 2px 0;
+		border-bottom: 1px solid var(--line);
+	}
+</style>

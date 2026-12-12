@@ -1,0 +1,1 @@
+CREATE INDEX `audit_entity_idx` ON `audit_log` (`entity`,`entity_id`,`created_at`);

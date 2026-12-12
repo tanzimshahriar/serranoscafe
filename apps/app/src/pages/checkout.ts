@@ -4,7 +4,7 @@
  */
 import type { APIRoute } from 'astro';
 import { z } from 'zod';
-import { createOrder, findTableByToken, MAX_LINES, MAX_QTY, orderUrl, priceCart, sendOrderConfirmation, startCheckout } from '../lib/orders';
+import { createOrder, findPickedTable, findTableByToken, MAX_LINES, MAX_QTY, orderUrl, priceCart, sendOrderConfirmation, startCheckout } from '../lib/orders';
 import { getSetting } from '../lib/settings';
 import { stripeConfigured } from '../lib/stripe';
 import { throttle } from '../lib/throttle';
@@ -17,7 +17,10 @@ const Cart = z
 
 const Body = z.object({
 	type: z.enum(['dine_in', 'pickup']),
+	/** The QR token: proof the customer scanned the code on the table. */
 	table: z.string().max(64).optional(),
+	/** A table picked by number. Not proof of anything, so it must pay up front. */
+	tableId: z.uuid().optional(),
 	name: z.string().trim().min(1, 'Tell us your name.').max(60),
 	phone: z
 		.string()
@@ -64,14 +67,27 @@ export const POST: APIRoute = async ({ request, clientAddress, locals }) => {
 		return json({ error: ordering.pausedMessage || 'We’ve paused orders for the moment. Please order at the counter.' }, 409);
 	}
 
-	const table = dineIn ? await findTableByToken(input.table ?? '') : null;
-	if (dineIn && !table) return json({ error: 'We couldn’t find your table. Please scan the QR code again.' }, 400);
+	const qrTable = dineIn && input.table ? await findTableByToken(input.table) : null;
+	const table = qrTable ?? (dineIn && input.tableId ? await findPickedTable({ id: input.tableId }) : null);
+	if (dineIn && !table) {
+		return json({ error: input.table ? 'We couldn’t find your table. Please scan the QR code again.' : 'We couldn’t find that table. Please pick it again.' }, 400);
+	}
 	if (!dineIn && !input.phone) return json({ error: 'Add a mobile number so we can reach you about your pickup.' }, 400);
 
-	// Pickup is always paid up front; tables can choose.
-	const payment = dineIn ? input.payment : 'stripe';
+	// Pickup and picked tables pay up front. Only a scanned QR code (proof the customer is at the
+	// table) may choose to pay at the counter; otherwise anyone could send unpaid orders to a table.
+	const payment = qrTable ? input.payment : 'stripe';
 	if (payment === 'stripe' && !stripeConfigured()) {
-		return json({ error: dineIn ? 'Card payment isn’t available right now. Choose “Pay at the counter”.' : 'Online payment isn’t available right now.' }, 503);
+		return json(
+			{
+				error: qrTable
+					? 'Card payment isn’t available right now. Choose “Pay at the counter”.'
+					: dineIn
+						? 'Card payment isn’t available right now. Scan the QR code on your table to pay at the counter.'
+						: 'Online payment isn’t available right now.',
+			},
+			503,
+		);
 	}
 
 	const priced = await priceCart(cart);
@@ -79,7 +95,8 @@ export const POST: APIRoute = async ({ request, clientAddress, locals }) => {
 
 	const order = await createOrder({
 		type: input.type,
-		source: dineIn ? 'table' : 'online',
+		// 'table' = scanned the QR code; a picked table counts as an online order.
+		source: qrTable ? 'table' : 'online',
 		paymentMethod: payment,
 		table: table && { id: table.id, label: table.label },
 		customerName: input.name,

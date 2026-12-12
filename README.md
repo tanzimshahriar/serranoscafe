@@ -36,8 +36,16 @@ With no `TURSO_DATABASE_URL`, everything uses the local SQLite file in `.data/`.
 ## How it fits together
 
 - **Menu and prices** live in the database. Staff edit them in **Admin → Menu**. Any change that affects the website (prices, items, photos, sections, hiding/showing) calls the website's **deploy hook**; the site rebuilds in a minute or two with the new menu baked in. Admin → Website shows the last rebuild and has a manual button.
-- **Ordering.** The home page of the app is pickup ordering, paid by Stripe Checkout. Each table has a QR code pointing to `/t/<token>`; those customers choose to pay now (Stripe) or at the counter. Guests check out without an account; signing up is optional and shows past orders.
+- **Ordering.** The app's home page asks "How are you eating?": **Takeaway** (`/pickup`, paid by Stripe Checkout) or **At a table**, where the customer taps their table number (`/table?n=4`). Each table also has a QR code pointing to `/t/<token>` that skips the question.
+  - A **scanned** table may choose to pay now (Stripe) or at the counter: the secret token proves they're at the table.
+  - A table **picked by number** always pays up front, because anyone can pick a number from home. This stops unpaid prank orders to tables.
+  - Guests check out without an account; signing up is optional and shows past orders.
 - **The kitchen board** (Admin → Orders) shows new / preparing / ready tickets. It never polls: it refreshes when you press **Refresh** (or the R key) or reload the page, and every action (advance, mark paid, cancel) updates only the affected tickets in place. Staff can also key in counter orders.
+- **Order history.** Orders are never deleted. Each one keeps the item names and prices as ordered, so later menu edits don't rewrite history.
+  - Admin → History lists any day or date range, with search.
+  - Each order page has a timeline of what happened and who did it (staff changes and Stripe payments, expiries and refunds).
+  - Admin → **Reports** (admins only) shows revenue, orders, average order, items sold, top items, busiest hours, weekdays, dine-in vs takeaway and payment methods.
+  - **Orders CSV** and **Items CSV** (admins only) export any range for spreadsheets: amounts in dollars, Melbourne times, escaped against formula injection. Each export is logged in Activity.
 - **Tables.** Admin → Tables adds, renames and deactivates tables, regenerates a table's QR (old printouts stop working) and prints A4 QR cards.
 - **Newsletter.** Sign-ups come from the website footer, checkout, account page or admin. Every address is double opt-in. Admin → Newsletter writes and sends campaigns in batches through Resend; a stalled send can be resumed without double-sending. Every email carries a one-click unsubscribe link and `List-Unsubscribe` headers, and the subscriber list exports to CSV.
 - **Roles.** `admin` (everything), `staff` (board, orders, menu availability), `customer`. Admin → Team creates staff accounts and changes roles.

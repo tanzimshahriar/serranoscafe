@@ -18,6 +18,7 @@ import {
 } from '@serranos/db/schema';
 import { CURRENCY } from '@serranos/db/money';
 import { PUBLIC_APP_URL } from 'astro:env/server';
+import { audit } from './audit';
 import { getDb } from './db';
 import { serviceDate } from './time';
 import { getStripe } from './stripe';
@@ -105,6 +106,30 @@ export async function findTableByToken(token: string) {
 		.from(diningTables)
 		.where(and(eq(diningTables.token, token), eq(diningTables.active, true)));
 	return table ?? null;
+}
+
+/**
+ * A table the customer picked from the list instead of scanning its QR code. Labels and ids are
+ * not secret, so these orders are not proof that someone is sitting there: checkout makes them
+ * pay up front.
+ */
+export async function findPickedTable(by: { id?: string; label?: string }) {
+	const where = by.id ? eq(diningTables.id, by.id) : by.label ? eq(diningTables.label, by.label) : undefined;
+	if (!where) return null;
+	const [table] = await getDb()
+		.select({ id: diningTables.id, label: diningTables.label })
+		.from(diningTables)
+		.where(and(where, eq(diningTables.active, true)));
+	return table ?? null;
+}
+
+/** Active tables in display order, for the "which table?" picker. Labels only: never tokens. */
+export async function listTablesForPicker() {
+	return getDb()
+		.select({ id: diningTables.id, label: diningTables.label })
+		.from(diningTables)
+		.where(eq(diningTables.active, true))
+		.orderBy(asc(diningTables.sortOrder), asc(diningTables.label));
 }
 
 export interface NewOrder {
@@ -233,6 +258,7 @@ export async function markPaidFromStripe(session: {
 
 	if (session.amount_total !== order.totalCents || session.currency !== CURRENCY) {
 		console.error('stripe amount mismatch', { orderId, expected: order.totalCents, got: session.amount_total });
+		await audit(STRIPE_ACTOR, 'order.stripe_mismatch', 'order', orderId, { number: order.number, expected: order.totalCents, got: session.amount_total, currency: session.currency });
 		return null;
 	}
 
@@ -248,17 +274,35 @@ export async function markPaidFromStripe(session: {
 		.where(and(eq(orders.id, orderId), ne(orders.paymentStatus, 'paid')))
 		.returning();
 
-	if (updated) await sendOrderConfirmation(updated, found.items);
+	if (updated) {
+		await audit(STRIPE_ACTOR, 'order.paid', 'order', orderId, { method: 'stripe', number: order.number, totalCents: order.totalCents });
+		await sendOrderConfirmation(updated, found.items);
+	}
 	return updated ?? order;
 }
 
 /** An abandoned Stripe session: the order never reached the kitchen, so cancel it. */
 export async function expireCheckout(sessionId: string) {
-	await getDb()
+	const rows = await getDb()
 		.update(orders)
 		.set({ status: 'cancelled' })
-		.where(and(eq(orders.stripeSessionId, sessionId), eq(orders.status, 'pending_payment')));
+		.where(and(eq(orders.stripeSessionId, sessionId), eq(orders.status, 'pending_payment')))
+		.returning({ id: orders.id, number: orders.number });
+	for (const r of rows) await audit(STRIPE_ACTOR, 'order.checkout_expired', 'order', r.id, { number: r.number });
 }
+
+/** A refund made in Stripe (here or in the Stripe dashboard). */
+export async function markRefundedFromStripe(paymentIntentId: string) {
+	const rows = await getDb()
+		.update(orders)
+		.set({ paymentStatus: 'refunded' })
+		.where(and(eq(orders.stripePaymentIntentId, paymentIntentId), ne(orders.paymentStatus, 'refunded')))
+		.returning({ id: orders.id, number: orders.number, totalCents: orders.totalCents });
+	for (const r of rows) await audit(STRIPE_ACTOR, 'order.refund', 'order', r.id, { number: r.number, totalCents: r.totalCents, method: 'stripe' });
+}
+
+/** How Stripe shows up in the activity log and order timelines. */
+const STRIPE_ACTOR = { id: 'stripe', email: 'Stripe' };
 
 export async function sendOrderConfirmation(order: Order, items?: OrderItem[]) {
 	if (!order.customerEmail) return;

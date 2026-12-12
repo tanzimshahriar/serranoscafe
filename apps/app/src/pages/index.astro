@@ -1,19 +1,236 @@
 ---
+/**
+ * The start of every order: takeaway, or which table you're at. Table QR codes skip this page and
+ * land on their table directly. Server-rendered links only, so it works without JavaScript and is
+ * cached at the edge like the menu.
+ */
 import Shop from '../layouts/Shop.astro';
-import OrderMenu from '../components/OrderMenu.astro';
-import { cacheMenuPage, loadMenu } from '../lib/menu';
+import Icon from '@serranos/brand/Icon.astro';
+import { cacheMenuPage } from '../lib/menu';
 import { getSetting } from '../lib/settings';
-import { stripeConfigured } from '../lib/stripe';
+import { listTablesForPicker } from '../lib/orders';
 
-const [menu, ordering] = await Promise.all([loadMenu(), getSetting('ordering')]);
+const [ordering, tables] = await Promise.all([getSetting('ordering'), listTablesForPicker()]);
 cacheMenuPage(Astro.response.headers);
+
+const pickupOpen = ordering.enabled && ordering.pickupEnabled;
+const tableOpen = ordering.enabled && ordering.tableEnabled;
+const paused = ordering.pausedMessage || 'Order at the counter and we’ll look after you.';
 ---
 
 <Shop
-	title="Order ahead · Serranos Cafe, Tarneit"
-	description="Order Serranos Cafe for pickup: halal brunch, burgers and specialty coffee, ready at the counter in Tarneit."
-	context="Pickup"
+	title="Order · Serranos Cafe, Tarneit"
+	description="Order Serranos Cafe takeaway for pickup, or order to your table: halal brunch, burgers and specialty coffee in Tarneit."
 	index
 >
-	<OrderMenu menu={menu} ordering={ordering} table={null} stripeReady={stripeConfigured()} />
+	<div class="start">
+		<section class="start__hero">
+			<p class="label start__eyebrow">Serranos Cafe · Tarneit</p>
+			<h1 class="start__title">
+				<span>How are</span>
+				<span class="start__row"><span class="start__slash" aria-hidden="true"></span><span>you eating?</span></span>
+			</h1>
+			{
+				!ordering.enabled && (
+					<p class="notice" role="status">
+						<Icon name="clock" />
+						<span><strong>We’re not taking orders here right now.</strong> {paused}</span>
+					</p>
+				)
+			}
+		</section>
+
+		<div class="start__options">
+			<section class="opt card" aria-labelledby="opt-takeaway">
+				<span class="opt__icon"><Icon name="bag" /></span>
+				<h2 id="opt-takeaway">Takeaway</h2>
+				<p class="muted">Order ahead and pay now, then grab it from the counter. Ready in about {ordering.pickupMinutes} minutes.</p>
+				{
+					pickupOpen ? (
+						<a class="btn opt__go" href="/pickup">
+							Order takeaway <Icon name="arrow" />
+						</a>
+					) : (
+						<p class="small muted">Takeaway orders are paused. {paused}</p>
+					)
+				}
+			</section>
+
+			<section class="opt card" aria-labelledby="opt-table">
+				<span class="opt__icon"><Icon name="table" /></span>
+				<h2 id="opt-table">At a table</h2>
+				{
+					!tableOpen ? (
+						<p class="small muted">Table orders are paused. {paused}</p>
+					) : tables.length === 0 ? (
+						<p class="muted">Scan the QR code on your table to order from your phone.</p>
+					) : (
+						<>
+							<p class="muted">Already sitting down? Tap your table number and we’ll bring it over.</p>
+							<nav aria-label="Choose your table">
+								<ul class="tables">
+									{tables.map((t) => (
+										<li>
+											<a class="tables__btn num" href={`/table?n=${encodeURIComponent(t.label)}`} aria-label={`Table ${t.label}`}>
+												{t.label}
+											</a>
+										</li>
+									))}
+								</ul>
+							</nav>
+							<p class="small muted opt__qr">
+								<Icon name="qr" />
+								<span>Or scan the QR code on your table. Scanning also lets you pay at the counter; picking a number here means paying by card.</span>
+							</p>
+						</>
+					)
+				}
+			</section>
+		</div>
+	</div>
 </Shop>
+
+<style>
+	.start {
+		max-width: 1180px;
+		margin-inline: auto;
+		padding: 0 var(--gutter) 120px;
+	}
+
+	.start__hero {
+		display: grid;
+		gap: 14px;
+		padding: clamp(28px, 6vw, 72px) 0 clamp(24px, 4vw, 44px);
+	}
+
+	.start__eyebrow {
+		color: var(--timber-text);
+	}
+
+	.start__title {
+		display: grid;
+		font-size: clamp(3rem, 1.4rem + 8vw, 7.5rem);
+		line-height: 0.88;
+		letter-spacing: -0.05em;
+		animation: rise 0.9s var(--ease-out) both;
+	}
+
+	.start__row {
+		display: flex;
+		align-items: center;
+		gap: 0.14em;
+		padding-left: 0.6em;
+	}
+
+	.start__slash {
+		flex: none;
+		width: max(2px, 0.03em);
+		height: 0.8em;
+		background: var(--timber);
+		transform: rotate(var(--slash));
+	}
+
+	@keyframes rise {
+		from {
+			clip-path: inset(0 0 100% 0);
+			transform: translateY(0.3em);
+		}
+		to {
+			clip-path: inset(-0.2em -0.2em -0.3em -0.2em);
+			transform: none;
+		}
+	}
+
+	.start__hero .notice {
+		max-width: 620px;
+	}
+
+	.start__options {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+		gap: 20px;
+		align-items: start;
+	}
+
+	.opt {
+		display: grid;
+		gap: 14px;
+		align-content: start;
+	}
+
+	.opt h2 {
+		font-size: clamp(1.8rem, 1.2rem + 2vw, 2.6rem);
+		letter-spacing: -0.03em;
+		line-height: 1;
+	}
+
+	.opt__icon {
+		display: grid;
+		place-items: center;
+		width: 48px;
+		height: 48px;
+		border-radius: 50%;
+		background: var(--ink);
+		color: var(--paper);
+	}
+
+	.opt__icon :global(svg) {
+		width: 22px;
+		height: 22px;
+	}
+
+	.opt__go {
+		justify-self: start;
+	}
+
+	.tables {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+		gap: 8px;
+		padding: 0;
+		margin: 0;
+		list-style: none;
+	}
+
+	.tables__btn {
+		display: grid;
+		place-items: center;
+		min-height: 56px;
+		padding: 6px 8px;
+		border: 1px solid var(--line);
+		border-radius: 14px;
+		font-size: 1.15rem;
+		text-align: center;
+		overflow-wrap: anywhere;
+		transition:
+			background-color 0.2s var(--ease-out),
+			color 0.2s var(--ease-out),
+			border-color 0.2s var(--ease-out);
+	}
+
+	.tables__btn:hover,
+	.tables__btn:focus-visible {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--paper);
+	}
+
+	.opt__qr {
+		display: flex;
+		gap: 8px;
+		align-items: flex-start;
+	}
+
+	.opt__qr :global(svg) {
+		flex: none;
+		width: 18px;
+		height: 18px;
+		margin-top: 2px;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.start__title {
+			animation: none;
+		}
+	}
+</style>

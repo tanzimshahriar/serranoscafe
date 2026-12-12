@@ -3,8 +3,11 @@ import { auth, forwardCookies, isAdmin, isStaff, type SessionUser } from './lib/
 
 /** Routes that need to know who is signed in. Everything else (the menu, order pages) never reads a session, so it can be cached. */
 const SESSION_ROUTES = /^\/(admin|account|login|signup|forgot|reset|checkout|api\/me)(\/|$)/;
-/** Inside /admin, these are for admins only. Staff get the order board, orders and sold-out toggles. */
-const ADMIN_ONLY = /^\/admin\/(tables|website|newsletter|team|settings|activity)(\/|$)/;
+/**
+ * Inside /admin, these are for admins only. Staff get the order board, orders and sold-out toggles.
+ * Reports (revenue) and order exports (customer contact details in bulk) are admin-only too.
+ */
+const ADMIN_ONLY = /^\/admin\/(tables|website|newsletter|team|settings|activity|reports|orders\/export)(\/|\.|$)/;
 
 const SECURITY_HEADERS: Record<string, string> = {
 	'x-content-type-options': 'nosniff',

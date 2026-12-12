@@ -1,8 +1,8 @@
 ---
-import { eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import Admin from '../../../layouts/Admin.astro';
 import Icon from '@serranos/brand/Icon.astro';
-import { user as users } from '@serranos/db/schema';
+import { auditLog, user as users, type OrderStatus } from '@serranos/db/schema';
 import { formatMoney } from '@serranos/db/money';
 import { getDb } from '../../../lib/db';
 import { isAdmin } from '../../../lib/auth';
@@ -26,9 +26,55 @@ if (Astro.request.method === 'POST') {
 const found = await getOrder(id);
 if (!found) return new Response('Order not found', { status: 404 });
 const { order, items } = found;
-const [staff] = order.createdById ? await getDb().select({ name: users.name }).from(users).where(eq(users.id, order.createdById)) : [];
+const db = getDb();
+const [[staff], events] = await Promise.all([
+	order.createdById ? db.select({ name: users.name }).from(users).where(eq(users.id, order.createdById)) : Promise.resolve([]),
+	db
+		.select({ action: auditLog.action, actor: auditLog.actorEmail, detail: auditLog.detail, at: auditLog.createdAt })
+		.from(auditLog)
+		.where(and(eq(auditLog.entity, 'order'), eq(auditLog.entityId, order.id)))
+		.orderBy(asc(auditLog.createdAt))
+		.limit(200),
+]);
+
+/* The order's story: when it was placed, then every change, with who made it. */
+const METHOD: Record<string, string> = { stripe: 'online by card', card: 'by card at the counter', cash: 'in cash', counter: 'at the counter' };
+const describe = (action: string, d: Record<string, unknown>): string | null => {
+	switch (action) {
+		case 'order.status':
+			return `Moved to ${STATUS_LABEL[d.to as OrderStatus] ?? d.to}`;
+		case 'order.cancel':
+			return 'Cancelled';
+		case 'order.paid':
+			return `Paid ${METHOD[String(d.method)] ?? ''}`.trim();
+		case 'order.refund':
+			return 'Refunded';
+		case 'order.checkout_expired':
+			return 'Card payment not completed; order dropped';
+		case 'order.stripe_mismatch':
+			return 'Stripe amount didn’t match the order. Check Stripe.';
+		default:
+			return null; // order.create is the "Placed" row
+	}
+};
+const timeline = [
+	{ at: order.createdAt, text: 'Placed', who: order.source === 'staff' ? (staff?.name ?? 'Staff') : order.customerName },
+	...events.flatMap((e) => {
+		const text = describe(e.action, (e.detail ?? {}) as Record<string, unknown>);
+		return text ? [{ at: e.at, text, who: e.actor ?? 'System' }] : [];
+	}),
+];
+// Orders paid before payments were logged still show when they were paid.
+if (order.paidAt && !events.some((e) => e.action === 'order.paid')) {
+	timeline.push({ at: order.paidAt, text: `Paid ${METHOD[order.paymentMethod] ?? ''}`.trim(), who: order.paymentMethod === 'stripe' ? 'Stripe' : '' });
+	timeline.sort((a, b) => a.at.getTime() - b.at.getTime());
+}
 const closed = order.status === 'completed' || order.status === 'cancelled';
-const sourceLabel = { online: 'Online (pickup)', table: 'Table QR', staff: `Staff${staff ? ` · ${staff.name}` : ''}` }[order.source];
+const sourceLabel = {
+	online: order.type === 'dine_in' ? 'Online (table picked by number, paid up front)' : 'Online (takeaway)',
+	table: 'Table QR',
+	staff: `Staff${staff ? ` · ${staff.name}` : ''}`,
+}[order.source];
 ---
 
 <Admin title={`Order #${order.number}`} eyebrow={when(order.createdAt)} flash={flash} refresh>
@@ -129,6 +175,19 @@ const sourceLabel = { online: 'Online (pickup)', table: 'Table QR', staff: `Staf
 				{order.completedAt && (<><dt>Completed</dt><dd>{when(order.completedAt)}</dd></>)}
 				{order.stripePaymentIntentId && (<><dt>Stripe</dt><dd class="num small">{order.stripePaymentIntentId}</dd></>)}
 			</dl>
+
+			<h2>Timeline</h2>
+			<ol class="timeline">
+				{timeline.map((t) => (
+					<li>
+						<span class="timeline__when num small muted">{when(t.at)}</span>
+						<span>
+							{t.text}
+							{t.who && <span class="small muted"> · {t.who}</span>}
+						</span>
+					</li>
+				))}
+			</ol>
 		</aside>
 	</div>
 </Admin>
@@ -188,6 +247,37 @@ const sourceLabel = { online: 'Online (pickup)', table: 'Table QR', staff: `Staf
 	.facts dd {
 		margin: 0;
 		overflow-wrap: anywhere;
+	}
+
+	.timeline {
+		display: grid;
+		gap: 0;
+		padding: 0;
+		margin: 0;
+		list-style: none;
+		border-left: 1px solid var(--line);
+	}
+
+	.timeline li {
+		position: relative;
+		display: grid;
+		gap: 2px;
+		padding: 0 0 14px 18px;
+	}
+
+	.timeline li::before {
+		content: '';
+		position: absolute;
+		left: -4px;
+		top: 0.45em;
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: var(--timber);
+	}
+
+	.timeline li:last-child {
+		padding-bottom: 0;
 	}
 
 	@media (max-width: 900px) {

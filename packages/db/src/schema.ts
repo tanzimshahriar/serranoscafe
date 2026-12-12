@@ -334,7 +334,7 @@ export const auditLog = sqliteTable(
 		detail: text('detail', { mode: 'json' }),
 		createdAt: createdAt(),
 	},
-	(t) => [index('audit_created_idx').on(t.createdAt)],
+	(t) => [index('audit_created_idx').on(t.createdAt), index('audit_entity_idx').on(t.entity, t.entityId, t.createdAt)],
 );
 
 /** Fixed-window rate limits for public endpoints (checkout, newsletter sign-up). */
