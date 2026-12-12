@@ -1,8 +1,10 @@
 ---
 /**
- * The customer ordering screen, shared by pickup (/pickup), table QR (/t/[token]) and picked-table
- * (/table?n=…) ordering. A QR table may pay at the counter; a picked table pays up front, because
- * anyone can pick a table number from home.
+ * The customer ordering screen. On / the menu shows straight away with an "Ordering for" dropdown
+ * (takeaway or any table) that can be changed at any time, here or in the cart. On /t/[token]
+ * (a table's QR code) it is locked to that table. A scanned table may pay at the counter; a table
+ * picked from the dropdown pays by card when card payment is available, because anyone can pick a
+ * table number from home.
  * Server-rendered menu; the cart lives in the browser (src/scripts/cart.ts) and only talks to
  * the server once, at checkout.
  */
@@ -15,17 +17,42 @@ import type { OrderingSettings } from '../lib/settings';
 interface Props {
 	menu: MenuSectionWithItems[];
 	ordering: OrderingSettings;
-	/** `token`: came from the table's QR code. `id`: picked from the list. */
-	table: { label: string; token: string } | { label: string; id: string } | null;
+	/** The table whose QR code was scanned. Null on / (the customer chooses in the dropdown). */
+	table: { label: string; token: string } | null;
 	stripeReady: boolean;
+	/** Tables for the "Ordering for" dropdown. Not used on a scanned QR table. */
+	tables?: { id: string; label: string }[];
+	/** Preselect this table in the dropdown (from /?table=4). */
+	initialTableId?: string | null;
 }
 
-const { menu, ordering, table, stripeReady } = Astro.props;
-const mode = table ? 'dine_in' : 'pickup';
-const viaQr = table !== null && 'token' in table;
+const { menu, ordering, table, stripeReady, tables = [], initialTableId = null } = Astro.props;
+const viaQr = table !== null;
+const mode = viaQr ? 'dine_in' : 'pickup';
 /** Only a scanned table gets the choice of paying at the counter. */
 const canPayLater = viaQr;
-const open = ordering.enabled && (table ? ordering.tableEnabled : ordering.pickupEnabled);
+/** Without card payment every order is still taken, as pay at the counter. */
+const counterOnly = !stripeReady;
+/** Not scanned: takeaway or any table, chosen in the "Ordering for" dropdown. */
+const showWhere = !viaQr && ordering.tableEnabled && tables.length > 0;
+const pickupOk = ordering.pickupEnabled;
+const selectedTable = showWhere ? (tables.find((t) => t.id === initialTableId)?.id ?? null) : null;
+/** What the dropdown starts on: a table from the URL, else takeaway, else "choose a table". */
+const initialWhere = selectedTable ?? (pickupOk ? 'pickup' : '');
+const startsAtTable = viaQr || Boolean(selectedTable);
+const open = ordering.enabled && (viaQr ? ordering.tableEnabled : pickupOk || showWhere);
+
+const ledes = {
+	pickup: counterOnly
+		? 'Order here, then walk in, pay and grab it from the counter. 100% halal, always.'
+		: 'Order and pay here, then walk in and grab it from the counter. 100% halal, always.',
+	table: counterOnly
+		? 'Pick what you like, send it to the kitchen, and we’ll bring it over. Pay at the counter.'
+		: canPayLater
+			? 'Pick what you like, send it to the kitchen, and we’ll bring it over. Pay now by card or at the counter.'
+			: 'Pick what you like, pay by card, and we’ll bring it over. Rather pay at the counter? Scan the QR code on your table.',
+};
+const tableLabel = (id: string | null) => tables.find((t) => t.id === id)?.label;
 const pad = (n: number) => String(n).padStart(2, '0');
 const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 ---
@@ -33,31 +60,52 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 <div class="om" data-order-menu data-mode={mode} data-open={String(open)}>
 	<section class="om__hero">
 		<p class="label om__eyebrow">
-			{table ? <>Table {table.label} · dine in</> : <>Takeaway · ready in about {ordering.pickupMinutes} min</>}
-			<a class="om__change" href="/">Change</a>
+			{viaQr ? (
+				<>
+					Table {table!.label} · dine in
+					<a class="om__change" href="/">Not at a table? Order takeaway</a>
+				</>
+			) : (
+				<>Serranos Cafe · Tarneit</>
+			)}
 		</p>
 		<h1 class="om__title">
 			<span>Order</span>
 			<span class="om__title-row">
 				<span class="om__slash" aria-hidden="true"></span>
-				<span>{table ? <>to table {table.label}.</> : <>ahead.</>}</span>
+				<span data-where-title>{viaQr ? <>to table {table!.label}.</> : selectedTable ? <>to table {tableLabel(selectedTable)}.</> : <>ahead.</>}</span>
 			</span>
 		</h1>
-		<p class="om__lede muted">
-			{
-				!table
-					? 'Order and pay here, then walk in and grab it from the counter. 100% halal, always.'
-					: canPayLater
-						? 'Pick what you like, send it to the kitchen, and we’ll bring it over. Pay now by card or at the counter.'
-						: 'Pick what you like, pay by card, and we’ll bring it over. Want to pay at the counter instead? Scan the QR code on your table.'
-			}
+		{
+			showWhere && (
+				<label class="om__where">
+					<span class="label">Ordering for</span>
+					<span class="om__where-box">
+						<select data-where-top aria-label="Ordering for: takeaway or your table">
+							{!pickupOk && <option value="" selected={!initialWhere} disabled>Choose your table</option>}
+							{pickupOk && <option value="pickup" selected={initialWhere === 'pickup'}>Takeaway · ready in about {ordering.pickupMinutes} min</option>}
+							<optgroup label="Dine in: we bring it to your table">
+								{tables.map((t) => (
+									<option value={t.id} selected={t.id === initialWhere} data-label={t.label}>
+										Table {t.label}
+									</option>
+								))}
+							</optgroup>
+						</select>
+						<Icon name="arrow-down" />
+					</span>
+				</label>
+			)
+		}
+		<p class="om__lede muted" data-where-lede data-pickup={ledes.pickup} data-table={ledes.table}>
+			{startsAtTable ? ledes.table : ledes.pickup}
 		</p>
 		{
 			!open && (
 				<p class="notice om__paused" role="status">
 					<Icon name="clock" />
 					<span>
-						<strong>We’re not taking {table ? 'table' : 'online'} orders right now.</strong>{' '}
+						<strong>We’re not taking {viaQr ? 'table' : 'online'} orders right now.</strong>{' '}
 						{ordering.pausedMessage || 'Have a look at the menu, or order at the counter.'}
 					</span>
 				</p>
@@ -160,7 +208,7 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 					<form class="cart__form" method="post" action="/checkout" data-checkout novalidate>
 						<header class="cart__head">
 							<div>
-								<p class="label">{table ? `Table ${table.label}` : 'Takeaway'}</p>
+								<p class="label" data-where-label>{viaQr ? `Table ${table!.label}` : selectedTable ? `Table ${tableLabel(selectedTable)}` : 'Takeaway'}</p>
 								<h2 id="cart-title">Your order</h2>
 							</div>
 							<button type="button" class="icon-btn" data-cart-close aria-label="Close">
@@ -173,13 +221,30 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 							<p class="cart__empty muted" data-cart-empty>Nothing here yet. Tap + on anything you like.</p>
 
 							<div class="cart__fields stack">
+								{showWhere && (
+									<label class="field">
+										<span>Ordering for</span>
+										<select name="where" data-where required>
+											{!pickupOk && <option value="" selected={!initialWhere} disabled>Choose your table</option>}
+											{pickupOk && <option value="pickup" selected={initialWhere === 'pickup'}>Takeaway, pick up at the counter</option>}
+											<optgroup label="Dine in: we bring it to your table">
+												{tables.map((t) => (
+													<option value={t.id} selected={t.id === initialWhere} data-label={t.label}>
+														Table {t.label}
+													</option>
+												))}
+											</optgroup>
+										</select>
+										{!counterOnly && <small class="muted" data-where-note hidden={!startsAtTable}>Paying by card. To pay at the counter instead, scan the QR code on your table.</small>}
+									</label>
+								)}
 								<label class="field">
 									<span>Your name</span>
 									<input name="name" autocomplete="name" required maxlength="60" data-remember />
 								</label>
 								<label class="field">
-									<span>Mobile {table ? <small>(optional)</small> : null}</span>
-									<input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="20" required={!table} data-remember />
+									<span>Mobile <small data-phone-optional hidden={!startsAtTable}>(optional)</small></span>
+									<input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="20" required={!startsAtTable} data-remember data-phone />
 								</label>
 								<label class="field">
 									<span>Email <small>(for your receipt)</small></span>
@@ -207,7 +272,7 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 										</div>
 									</fieldset>
 								) : (
-									<input type="hidden" name="payment" value="stripe" />
+									<input type="hidden" name="payment" value={counterOnly ? 'counter' : 'stripe'} />
 								)}
 
 								<label class="check small">
@@ -224,13 +289,13 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 								<span class="num" data-cart-sum>{formatMoney(0)}</span>
 							</div>
 							<input type="hidden" name="cart" data-cart-input />
-							<input type="hidden" name="type" value={mode} />
-							{table && ('token' in table ? <input type="hidden" name="table" value={table.token} /> : <input type="hidden" name="tableId" value={table.id} />)}
+							{!showWhere && <input type="hidden" name="type" value={mode} />}
+							{viaQr && <input type="hidden" name="table" value={table!.token} />}
 							<button class="btn btn--block cart__submit" type="submit" data-cart-submit>
-								<span data-submit-label>{canPayLater ? 'Send to the kitchen' : 'Pay'}</span>
+								<span data-submit-label>{canPayLater || counterOnly ? 'Send to the kitchen' : 'Pay'}</span>
 								<Icon name="arrow" />
 							</button>
-							{!canPayLater && !stripeReady && <p class="small muted">Online payment isn’t set up yet.</p>}
+							{counterOnly && <p class="small muted">Card payment isn’t available right now, so you’ll pay at the counter.</p>}
 						</footer>
 					</form>
 				</dialog>
@@ -271,6 +336,60 @@ const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
 
 	.om__change:hover {
 		color: var(--timber-text);
+	}
+
+	.om__where {
+		display: grid;
+		gap: 6px;
+		justify-items: start;
+		max-width: 100%;
+	}
+
+	.om__where .label {
+		color: var(--muted);
+	}
+
+	.om__where-box {
+		position: relative;
+		display: inline-grid;
+		max-width: 100%;
+	}
+
+	.om__where-box select {
+		appearance: none;
+		-webkit-appearance: none;
+		max-width: 100%;
+		padding: 14px 52px 14px 22px;
+		border: 1px solid var(--ink);
+		border-radius: 999px;
+		background: var(--ink);
+		color: var(--paper);
+		font: inherit;
+		font-size: clamp(1rem, 0.9rem + 0.4vw, 1.15rem);
+		font-weight: 600;
+		text-overflow: ellipsis;
+		cursor: pointer;
+		transition: background-color 0.2s var(--ease-out);
+	}
+
+	.om__where-box select:hover {
+		background: color-mix(in oklab, var(--ink) 88%, var(--timber));
+	}
+
+	.om__where-box select:focus-visible {
+		outline: 2px solid var(--timber);
+		outline-offset: 3px;
+	}
+
+	.om__where-box :global(svg) {
+		position: absolute;
+		right: 20px;
+		top: 50%;
+		width: 18px;
+		height: 18px;
+		transform: translateY(-50%);
+		color: var(--paper);
+		pointer-events: none;
 	}
 
 	.om__title {

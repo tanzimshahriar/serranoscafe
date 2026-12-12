@@ -15,6 +15,13 @@
       "when": 1797069900266,
       "tag": "0001_audit_entity_index",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797072806444,
+      "tag": "0002_order_device_hash",
+      "breakpoints": true
     }
   ]
 }

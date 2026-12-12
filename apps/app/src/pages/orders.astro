@@ -1,0 +1,101 @@
+---
+/**
+ * "Your orders". Signed in: the account's orders (this browser's guest orders are claimed first,
+ * in middleware). Guest: orders placed from this browser, found by its private device cookie
+ * (src/lib/device.ts), and only ones that don't belong to an account. Never cached.
+ */
+import { and, desc, eq, gte, isNull } from 'drizzle-orm';
+import Shop from '../layouts/Shop.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import OrderList from '../components/OrderList.astro';
+import { orders } from '@serranos/db/schema';
+import { getDb } from '../lib/db';
+import { hashDevice, readDevice } from '../lib/device';
+
+Astro.response.headers.set('cache-control', 'private, no-store');
+Astro.response.headers.set('referrer-policy', 'no-referrer');
+
+const user = Astro.locals.user;
+const columns = {
+	id: orders.id,
+	number: orders.number,
+	type: orders.type,
+	tableLabel: orders.tableLabel,
+	status: orders.status,
+	totalCents: orders.totalCents,
+	createdAt: orders.createdAt,
+};
+const db = getDb();
+const token = user ? null : readDevice(Astro.cookies);
+const list = user
+	? await db.select(columns).from(orders).where(eq(orders.userId, user.id)).orderBy(desc(orders.createdAt)).limit(50)
+	: token
+		? await db
+				.select(columns)
+				.from(orders)
+				.where(
+					and(
+						eq(orders.deviceHash, await hashDevice(token)),
+						isNull(orders.userId),
+						// Guests see the last 90 days; an account keeps everything.
+						gte(orders.createdAt, new Date(Date.now() - 90 * 86_400_000)),
+					),
+				)
+				.orderBy(desc(orders.createdAt))
+				.limit(30)
+		: [];
+---
+
+<Shop title="Your orders · Serranos Cafe">
+	<section class="mine">
+		<p class="label mine__eyebrow">{user ? `Signed in as ${user.email}` : 'On this device'}</p>
+		<h1 class="title">Your orders</h1>
+
+		{
+			list.length === 0 ? (
+				<p class="muted">
+					{user ? 'No orders on your account yet.' : 'No orders from this device yet. Orders you place here are saved on this device so you can come back to them.'}
+				</p>
+			) : (
+				<div class="card">
+					<OrderList orders={list} />
+				</div>
+			)
+		}
+
+		{
+			!user && (
+				<div class="card card--flat stack mine__keep">
+					<p>
+						<strong>Keep them for good.</strong> These are saved on this device only. Create an account (or sign in) and we’ll add them to it,
+						as long as they used the same email address, or none.
+					</p>
+					<div class="cluster">
+						<a class="btn btn--sm" href="/signup?next=/orders">Create an account <Icon name="arrow" /></a>
+						<a class="btn btn--sm btn--ghost" href="/login?next=/orders">Sign in</a>
+					</div>
+				</div>
+			)
+		}
+
+		<a class="link" href="/">Back to the menu</a>
+	</section>
+</Shop>
+
+<style>
+	.mine {
+		display: grid;
+		gap: 20px;
+		max-width: 760px;
+		margin-inline: auto;
+		padding: clamp(32px, 7vw, 80px) var(--gutter) 120px;
+	}
+
+	.mine__eyebrow {
+		color: var(--timber-text);
+	}
+
+	.mine .link {
+		justify-self: start;
+	}
+</style>

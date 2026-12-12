@@ -24,6 +24,7 @@ const { title, description, index, context, home = '/' } = Astro.props;
 			{context && <span class="pill pill--timber shopbar__ctx">{context}</span>}
 			<nav class="shopbar__nav" aria-label="Account">
 				<a class="shopbar__link" href={PUBLIC_SITE_URL} rel="noopener">Website</a>
+				<a class="icon-btn" href="/orders" aria-label="Your orders" title="Your orders"><Icon name="bag" /></a>
 				<a class="icon-btn" href="/account" aria-label="Your account"><Icon name="user" /></a>
 			</nav>
 		</div>

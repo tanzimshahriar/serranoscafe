@@ -63,6 +63,7 @@ const steps = ['received', 'preparing', 'ready', 'completed'] as const;
 const order = found?.order;
 const stepIndex = order ? steps.indexOf(order.status as (typeof steps)[number]) : -1;
 const cancelledReturn = Astro.url.searchParams.get('cancelled') === '1';
+const cardUnavailable = Astro.url.searchParams.get('card') === 'unavailable';
 
 const headline = !order
 	? ''
@@ -123,6 +124,10 @@ const detail = !order
 					</div>
 				</div>
 
+				{cardUnavailable && order.paymentStatus === 'unpaid' && order.paymentMethod === 'counter' && (
+					<p class="notice">Card payment wasn’t working just now, so we sent your order straight to the kitchen. Please pay at the counter.</p>
+				)}
+
 				{cancelledReturn && order.status === 'pending_payment' && (
 					<p class="notice">Payment wasn’t finished. Your order is saved: pay below when you’re ready.</p>
 				)}
@@ -176,7 +181,7 @@ const detail = !order
 
 				<div class="cluster">
 					<a class="btn btn--sm btn--ghost" href={menuHref}>Order something else</a>
-					<span class="small muted">Bookmark this page to check on your order.</span>
+					<span class="small muted">Saved on this device: find it any time under <a class="link" href="/orders">Your orders</a>.</span>
 				</div>
 			</section>
 		)

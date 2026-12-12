@@ -1,8 +1,11 @@
 import { defineMiddleware } from 'astro:middleware';
 import { auth, forwardCookies, isAdmin, isStaff, type SessionUser } from './lib/auth';
+import { claimDeviceOrders } from './lib/device';
 
 /** Routes that need to know who is signed in. Everything else (the menu, order pages) never reads a session, so it can be cached. */
-const SESSION_ROUTES = /^\/(admin|account|login|signup|forgot|reset|checkout|api\/me)(\/|$)/;
+const SESSION_ROUTES = /^\/(admin|account|orders|login|signup|forgot|reset|checkout|api\/me)(\/|$)/;
+/** Where a signed-in customer lands (after sign-in or sign-up): claim this browser's guest orders. */
+const CLAIM_ROUTES = /^\/(account|orders)\/?$/;
 /**
  * Inside /admin, these are for admins only. Staff get the order board, orders and sold-out toggles.
  * Reports (revenue) and order exports (customer contact details in bulk) are admin-only too.
@@ -29,6 +32,10 @@ export const onRequest = defineMiddleware(async (ctx, next) => {
 			const u = response.user as typeof response.user & { role?: string };
 			ctx.locals.user = { id: u.id, name: u.name, email: u.email, role: (u.role ?? 'customer') as SessionUser['role'] };
 		}
+	}
+
+	if (ctx.locals.user && CLAIM_ROUTES.test(path) && ctx.request.method === 'GET') {
+		await claimDeviceOrders(ctx.locals.user, ctx.cookies).catch((err) => console.error('claiming device orders failed', err));
 	}
 
 	if (path.startsWith('/admin')) {

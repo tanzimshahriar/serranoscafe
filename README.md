@@ -29,17 +29,22 @@ npm run dev:web                   # website     http://localhost:4321
 npm run dev:app                   # ordering    http://localhost:4322   (admin at /admin)
 ```
 
-With no `TURSO_DATABASE_URL`, everything uses the local SQLite file in `.data/`. Without Stripe keys, table orders can still be placed as "pay at the counter". Without Resend, emails print to the app's console. Without Blob, image upload is disabled.
+With no `TURSO_DATABASE_URL`, everything uses the local SQLite file in `.data/`. For card payments locally, put the Stripe **sandbox** test key (`sk_test_…`, from `vercel env pull` on the app project) in `STRIPE_SECRET_KEY`; returning from Stripe confirms the payment, so no webhook is needed locally (run `stripe listen --forward-to localhost:4322/api/stripe/webhook` if you want expiry and refund events too). Without a key, orders are still taken as "pay at the counter". Without Resend, emails print to the app's console. Without Blob, image upload is disabled.
 
 `npm run check` type-checks every workspace.
 
 ## How it fits together
 
 - **Menu and prices** live in the database. Staff edit them in **Admin → Menu**. Any change that affects the website (prices, items, photos, sections, hiding/showing) calls the website's **deploy hook**; the site rebuilds in a minute or two with the new menu baked in. Admin → Website shows the last rebuild and has a manual button.
-- **Ordering.** The app's home page asks "How are you eating?": **Takeaway** (`/pickup`, paid by Stripe Checkout) or **At a table**, where the customer taps their table number (`/table?n=4`). Each table also has a QR code pointing to `/t/<token>` that skips the question.
-  - A **scanned** table may choose to pay now (Stripe) or at the counter: the secret token proves they're at the table.
-  - A table **picked by number** always pays up front, because anyone can pick a number from home. This stops unpaid prank orders to tables.
-  - Guests check out without an account; signing up is optional and shows past orders.
+- **Ordering.** The app opens straight on the menu. An **Ordering for** dropdown at the top (and the same one in the cart) switches between **Takeaway** and any table at any time; the choice is remembered for a few hours, and `/?table=4` preselects a table. A table's QR code (`/t/<token>`) skips the dropdown and locks to that table.
+  - A **scanned** table may pay now (Stripe) or at the counter: the secret token proves they're at the table.
+  - Takeaway and tables **picked from the dropdown** pay by card, because anyone can pick a table number from home.
+  - **No card payment, still an order.** If Stripe isn't configured, or fails to open a payment page, the order is taken anyway as "pay at the counter" and shown that way on the board and in the order timeline.
+  - Guests check out without an account; signing up is optional.
+- **Your orders, saved on the device.** Checkout gives the browser a random 256-bit token in an httpOnly cookie and stores only its SHA-256 on the order, so `/orders` (the bag icon) lists that browser's orders after the tab is closed.
+  - Signed in, orders belong to the account from the start, taken from the session and never from the form.
+  - When a customer signs up or signs in, this browser's guest orders are linked to the account only if all of these hold: same browser cookie, not already linked to anyone (one atomic `UPDATE … WHERE user_id IS NULL`, so an order can never move between accounts), and the checkout email matches the account's or was left blank. Staff and admin accounts never claim.
+  - Signing out sends `Clear-Site-Data: "storage"`; signed out, a device shows only unlinked guest orders.
 - **The kitchen board** (Admin → Orders) shows new / preparing / ready tickets. It never polls: it refreshes when you press **Refresh** (or the R key) or reload the page, and every action (advance, mark paid, cancel) updates only the affected tickets in place. Staff can also key in counter orders.
 - **Order history.** Orders are never deleted. Each one keeps the item names and prices as ordered, so later menu edits don't rewrite history.
   - Admin → History lists any day or date range, with search.

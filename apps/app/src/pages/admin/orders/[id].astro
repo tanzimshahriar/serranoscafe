@@ -51,6 +51,8 @@ const describe = (action: string, d: Record<string, unknown>): string | null => 
 			return 'Refunded';
 		case 'order.checkout_expired':
 			return 'Card payment not completed; order dropped';
+		case 'order.payment_fallback':
+			return 'Card payment unavailable; sent to the kitchen as pay at the counter';
 		case 'order.stripe_mismatch':
 			return 'Stripe amount didn’t match the order. Check Stripe.';
 		default:

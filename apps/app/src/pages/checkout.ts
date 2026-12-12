@@ -4,10 +4,11 @@
  */
 import type { APIRoute } from 'astro';
 import { z } from 'zod';
-import { createOrder, findPickedTable, findTableByToken, MAX_LINES, MAX_QTY, orderUrl, priceCart, sendOrderConfirmation, startCheckout } from '../lib/orders';
+import { createOrder, findPickedTable, payAtCounterInstead, findTableByToken, MAX_LINES, MAX_QTY, orderUrl, priceCart, sendOrderConfirmation, startCheckout } from '../lib/orders';
 import { getSetting } from '../lib/settings';
 import { stripeConfigured } from '../lib/stripe';
 import { throttle } from '../lib/throttle';
+import { ensureDevice } from '../lib/device';
 import { EMAIL_RE, requestSubscription } from '../lib/newsletter';
 
 const Cart = z
@@ -20,7 +21,7 @@ const Body = z.object({
 	/** The QR token: proof the customer scanned the code on the table. */
 	table: z.string().max(64).optional(),
 	/** A table picked by number. Not proof of anything, so it must pay up front. */
-	tableId: z.uuid().optional(),
+	tableId: z.uuid({ error: 'We couldn’t find that table. Please pick it again.' }).optional(),
 	name: z.string().trim().min(1, 'Tell us your name.').max(60),
 	phone: z
 		.string()
@@ -44,12 +45,19 @@ const Body = z.object({
 const json = (data: unknown, status = 200) =>
 	new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 
-export const POST: APIRoute = async ({ request, clientAddress, locals }) => {
+export const POST: APIRoute = async ({ request, clientAddress, locals, cookies }) => {
 	if (!(await throttle('checkout', clientAddress, 15, 600))) {
 		return json({ error: 'Too many orders from this device. Please ask at the counter.' }, 429);
 	}
 
-	const form = Object.fromEntries(await request.formData());
+	const form: Record<string, FormDataEntryValue | undefined> = Object.fromEntries(await request.formData());
+	// The cart's "Where's this going?" dropdown: "pickup" or a table id picked from the list.
+	if (typeof form.where === 'string' && form.where) {
+		form.type = form.where === 'pickup' ? 'pickup' : 'dine_in';
+		form.tableId = form.where === 'pickup' ? undefined : form.where;
+		delete form.table;
+	}
+	delete form.where;
 	const parsed = Body.safeParse(form);
 	if (!parsed.success) return json({ error: parsed.error.issues[0]?.message ?? 'Please check your details.' }, 400);
 	const input = parsed.data;
@@ -74,21 +82,11 @@ export const POST: APIRoute = async ({ request, clientAddress, locals }) => {
 	}
 	if (!dineIn && !input.phone) return json({ error: 'Add a mobile number so we can reach you about your pickup.' }, 400);
 
-	// Pickup and picked tables pay up front. Only a scanned QR code (proof the customer is at the
-	// table) may choose to pay at the counter; otherwise anyone could send unpaid orders to a table.
-	const payment = qrTable ? input.payment : 'stripe';
-	if (payment === 'stripe' && !stripeConfigured()) {
-		return json(
-			{
-				error: qrTable
-					? 'Card payment isn’t available right now. Choose “Pay at the counter”.'
-					: dineIn
-						? 'Card payment isn’t available right now. Scan the QR code on your table to pay at the counter.'
-						: 'Online payment isn’t available right now.',
-			},
-			503,
-		);
-	}
+	// Card first: pickup and picked tables pay up front, and only a scanned QR code (proof the
+	// customer is at the table) may choose the counter. If card payment isn't available, the order
+	// is still taken and paid at the counter: a lost sale is worse than an unpaid ticket staff can see.
+	const wantsCard = qrTable ? input.payment === 'stripe' : true;
+	const payment = wantsCard && stripeConfigured() ? 'stripe' : 'counter';
 
 	const priced = await priceCart(cart);
 	if (!priced.ok) return json({ error: priced.error, unavailable: priced.unavailable }, 409);
@@ -103,7 +101,10 @@ export const POST: APIRoute = async ({ request, clientAddress, locals }) => {
 		customerPhone: input.phone,
 		customerEmail: input.email,
 		notes: input.notes,
+		// Signed in: the order is the account's from the start (from the session, never the form).
 		userId: locals.user?.id ?? null,
+		// Guest or not: remembered on this browser, so it can be found again after closing the tab.
+		deviceHash: await ensureDevice(cookies),
 		lines: priced.lines,
 		subtotalCents: priced.subtotalCents,
 	});
@@ -124,7 +125,11 @@ export const POST: APIRoute = async ({ request, clientAddress, locals }) => {
 		const url = await startCheckout(order, priced.lines);
 		return json({ redirect: url, order: summary });
 	} catch (err) {
-		console.error('stripe checkout failed', order.id, err);
-		return json({ error: 'We couldn’t open the payment page. Please try again in a moment.' }, 502);
+		// Stripe is down or refused: keep the order and send it to the kitchen as pay at the counter.
+		console.error('stripe checkout failed, taking the order as pay at the counter', order.id, err);
+		const taken = await payAtCounterInstead(order.id);
+		if (!taken) return json({ error: 'We couldn’t open the payment page. Please try again in a moment.' }, 502);
+		await sendOrderConfirmation(taken);
+		return json({ redirect: `${orderUrl(order.id)}?card=unavailable`, order: summary });
 	}
 };

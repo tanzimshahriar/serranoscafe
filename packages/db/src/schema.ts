@@ -210,6 +210,11 @@ export const orders = sqliteTable(
 		customerPhone: text('customer_phone'),
 		customerEmail: text('customer_email'),
 		userId: text('user_id').references(() => user.id, { onDelete: 'set null' }),
+		/**
+		 * SHA-256 of the browser's private device cookie at checkout, so a guest can find their orders
+		 * again and claim them when they sign up. Only the hash is stored; the cookie is httpOnly.
+		 */
+		deviceHash: text('device_hash'),
 		notes: text('notes'),
 		subtotalCents: integer('subtotal_cents').notNull(),
 		totalCents: integer('total_cents').notNull(),
@@ -227,6 +232,7 @@ export const orders = sqliteTable(
 		index('orders_status_idx').on(t.status, t.createdAt),
 		index('orders_created_idx').on(t.createdAt),
 		index('orders_user_idx').on(t.userId, t.createdAt),
+		index('orders_device_idx').on(t.deviceHash, t.createdAt),
 	],
 );
 

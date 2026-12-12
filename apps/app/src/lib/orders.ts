@@ -144,6 +144,8 @@ export interface NewOrder {
 	customerEmail?: string | null;
 	notes?: string | null;
 	userId?: string | null;
+	/** Hash of the customer's device cookie (src/lib/device.ts). */
+	deviceHash?: string | null;
 	createdById?: string | null;
 	lines: PricedLine[];
 	subtotalCents: number;
@@ -177,6 +179,7 @@ export async function createOrder(input: NewOrder): Promise<Order> {
 				customerEmail: input.customerEmail || null,
 				notes: input.notes || null,
 				userId: input.userId ?? null,
+				deviceHash: input.deviceHash ?? null,
 				createdById: input.createdById ?? null,
 				subtotalCents: input.subtotalCents,
 				totalCents: input.subtotalCents,
@@ -289,6 +292,20 @@ export async function expireCheckout(sessionId: string) {
 		.where(and(eq(orders.stripeSessionId, sessionId), eq(orders.status, 'pending_payment')))
 		.returning({ id: orders.id, number: orders.number });
 	for (const r of rows) await audit(STRIPE_ACTOR, 'order.checkout_expired', 'order', r.id, { number: r.number });
+}
+
+/**
+ * Card payment couldn't start (Stripe down or refusing): turn a waiting order into a normal
+ * pay-at-the-counter ticket so it still reaches the kitchen. Only touches orders still waiting.
+ */
+export async function payAtCounterInstead(orderId: string): Promise<Order | null> {
+	const [row] = await getDb()
+		.update(orders)
+		.set({ paymentMethod: 'counter', status: 'received' })
+		.where(and(eq(orders.id, orderId), eq(orders.status, 'pending_payment'), ne(orders.paymentStatus, 'paid')))
+		.returning();
+	if (row) await audit(null, 'order.payment_fallback', 'order', orderId, { number: row.number });
+	return row ?? null;
 }
 
 /** A refund made in Stripe (here or in the Stripe dashboard). */

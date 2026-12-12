@@ -194,6 +194,51 @@ if (root) {
 		if ((event.target as HTMLInputElement).name === 'payment') updateSubmit();
 	});
 
+	/* ------------------------------------------------- takeaway or table */
+
+	// Two dropdowns, one choice: "Ordering for" above the menu, and the same field in the cart
+	// (the one that's submitted). Remembered for a few hours so a reload doesn't reset it.
+	const WHERE_KEY = 'serranos:where:v1';
+	const WHERE_TTL = 3 * 60 * 60 * 1000;
+	const host = root; // narrowed: functions below can't see the `if (root)`
+	const whereTop = host.querySelector<HTMLSelectElement>('[data-where-top]');
+	const whereCart = form?.querySelector<HTMLSelectElement>('[data-where]') ?? null;
+
+	function applyWhere(value: string, remember: boolean) {
+		const pick = [whereTop, whereCart].find((s) => s && [...s.options].some((o) => o.value === value && !o.disabled));
+		if (!pick) return;
+		for (const s of [whereTop, whereCart]) if (s) s.value = value;
+		const option = [...pick.options].find((o) => o.value === value)!;
+		const atTable = value !== 'pickup';
+		const label = option.dataset.label;
+
+		const phone = form?.querySelector<HTMLInputElement>('[data-phone]');
+		if (phone) phone.required = !atTable;
+		const optional = form?.querySelector<HTMLElement>('[data-phone-optional]');
+		if (optional) optional.hidden = !atTable;
+		const note = form?.querySelector<HTMLElement>('[data-where-note]');
+		if (note) note.hidden = !atTable;
+		const head = form?.querySelector<HTMLElement>('[data-where-label]');
+		if (head) head.textContent = atTable ? `Table ${label}` : 'Takeaway';
+		const title = host.querySelector<HTMLElement>('[data-where-title]');
+		if (title) title.textContent = atTable ? `to table ${label}.` : 'ahead.';
+		const lede = host.querySelector<HTMLElement>('[data-where-lede]');
+		if (lede) lede.textContent = (atTable ? lede.dataset.table : lede.dataset.pickup) ?? lede.textContent;
+
+		if (remember) localStorage.setItem(WHERE_KEY, JSON.stringify({ value, at: Date.now() }));
+	}
+
+	for (const s of [whereTop, whereCart]) s?.addEventListener('change', () => applyWhere(s.value, true));
+
+	if (whereTop || whereCart) {
+		// A table in the link (/?table=4) wins; otherwise the last choice from the past few hours.
+		const fromUrl = new URL(location.href).searchParams.has('table');
+		const saved = read<{ value: string; at: number } | null>(WHERE_KEY, null);
+		applyWhere((whereTop ?? whereCart)!.value, fromUrl);
+		// A saved table that no longer exists is simply ignored.
+		if (!fromUrl && saved && Date.now() - saved.at < WHERE_TTL) applyWhere(saved.value, false);
+	}
+
 	// Prefill name / phone / email from last time.
 	const me = read<Record<string, string>>(ME_KEY, {});
 	for (const input of form?.querySelectorAll<HTMLInputElement>('[data-remember]') ?? []) {
