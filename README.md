@@ -1,51 +1,133 @@
-# Serranos Cafe — website
+# Serranos Cafe
 
-A five-page site for Serranos Cafe, Tarneit Gardens: home, the full menu, the cafe's story, reviews and a visit page, with ordering links (Uber Eats, phone, directions), live opening status and the cafe's own photos. Built with Astro 7, GSAP and Lenis, and deployable as plain static files.
+Two apps that share one database and one look:
 
-## Run it
+| App | What it is | Where it runs |
+| --- | --- | --- |
+| **Website** (`apps/web`) | The five-page marketing site: menu, story, reviews, visit. Static HTML, rebuilt whenever the menu changes. | Vercel (static) |
+| **Ordering app** (`apps/app`) | Pickup ordering, table ordering by QR code, Stripe payments, customer accounts, newsletter, and the staff/admin back office. | Vercel (server, Tokyo `hnd1`, next to the database) |
+
+```
+apps/web         static website (Astro 7)
+apps/app         ordering app + admin (Astro 7, server-rendered)
+packages/db      Drizzle schema, migrations, seed, shared queries (SQLite: Turso now, Cloudflare D1 later)
+packages/brand   design tokens, fonts, logo, icons and photos used by both apps
+```
+
+## Run it locally
+
+Needs Node 22.12+.
 
 ```sh
 npm install
-npm run dev       # http://localhost:4321
-npm run build     # outputs static files to dist/
-npm run preview   # serve the built site
+cp .env.example .env              # then set BETTER_AUTH_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD
+npm run db:migrate                # creates .data/serranos.db
+npm run db:seed                   # menu + first admin account
+npm run seed -w @serranos/db -- --tables=12   # optional: tables 1–12 with QR tokens
+
+npm run dev:web                   # website     http://localhost:4321
+npm run dev:app                   # ordering    http://localhost:4322   (admin at /admin)
 ```
 
-## Edit the content
+With no `TURSO_DATABASE_URL`, everything uses the local SQLite file in `.data/`. Without Stripe keys, table orders can still be placed as "pay at the counter". Without Resend, emails print to the app's console. Without Blob, image upload is disabled.
 
-Everything a cafe owner would want to change lives in four files:
+`npm run check` type-checks every workspace.
+
+## How it fits together
+
+- **Menu and prices** live in the database. Staff edit them in **Admin → Menu**. Any change that affects the website (prices, items, photos, sections, hiding/showing) calls the website's **deploy hook**; the site rebuilds in a minute or two with the new menu baked in. Admin → Website shows the last rebuild and has a manual button.
+- **Ordering.** The home page of the app is pickup ordering, paid by Stripe Checkout. Each table has a QR code pointing to `/t/<token>`; those customers choose to pay now (Stripe) or at the counter. Guests check out without an account; signing up is optional and shows past orders.
+- **The kitchen board** (Admin → Orders) shows new / preparing / ready tickets. It never polls: it refreshes when you press **Refresh** (or the R key) or reload the page, and every action (advance, mark paid, cancel) updates only the affected tickets in place. Staff can also key in counter orders.
+- **Tables.** Admin → Tables adds, renames and deactivates tables, regenerates a table's QR (old printouts stop working) and prints A4 QR cards.
+- **Newsletter.** Sign-ups come from the website footer, checkout, account page or admin. Every address is double opt-in. Admin → Newsletter writes and sends campaigns in batches through Resend; a stalled send can be resumed without double-sending. Every email carries a one-click unsubscribe link and `List-Unsubscribe` headers, and the subscriber list exports to CSV.
+- **Roles.** `admin` (everything), `staff` (board, orders, menu availability), `customer`. Admin → Team creates staff accounts and changes roles.
+
+### Security
+
+- Sessions via Better Auth (httpOnly cookies, scrypt password hashing, database-backed rate limits on sign-in).
+- Every form is checked for same-origin (`security.checkOrigin`) and every page ships a hash-based Content Security Policy.
+- Prices are always recalculated on the server; the cart in the browser is only a convenience. Stripe payments are confirmed by signed webhook (deduplicated) and checked against the order total before an order is marked paid.
+- Uploads are size-limited and checked by their actual bytes, not the file name. Throttles on checkout, sign-up, newsletter and password reset.
+- Admin pages, account pages and API responses are `no-store`; menus are cached at the edge for 20 seconds.
+- Every admin change is written to Admin → Activity.
+
+## Deploy on Vercel
+
+Create **two Vercel projects from this one repository**:
+
+| Project | Root directory | Framework | Build command |
+| --- | --- | --- | --- |
+| Website | `apps/web` | Astro | default (`npm run build`) |
+| Ordering app | `apps/app` | Astro | from `apps/app/vercel.json` (runs migrations, then builds) |
+
+Then:
+
+1. **Database.** Create a Turso database. The Vercel Marketplace integration (`vercel integration add tursocloud/database`) offers no Sydney region, so it lives in Tokyo (`hnd1`) and `apps/app/vercel.json` runs the app's functions in the same region: one round trip from the customer instead of one per query. Give the app a read-write token and, ideally, the website a **read-only** token (`turso db tokens create <db> --read-only`).
+2. **Blob.** In the ordering app project: Storage → Blob → create. This sets `BLOB_READ_WRITE_TOKEN`.
+3. **Deploy hook.** Website project → Settings → Git → Deploy Hooks → create one for `main`. Put the URL in the app's `WEBSITE_DEPLOY_HOOK_URL`.
+4. **Stripe.** Add a webhook endpoint at `https://<app-domain>/api/stripe/webhook` for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired` and `charge.refunded`. Put the signing secret in `STRIPE_WEBHOOK_SECRET`.
+5. **Resend.** Verify the sending domain, then set `RESEND_API_KEY` and `EMAIL_FROM`.
+6. **Domains.** e.g. `serranoscafe.com.au` → website, `order.serranoscafe.com.au` → app. Set `PUBLIC_SITE_URL` and `PUBLIC_APP_URL` to match, in both projects.
+7. Run `npm run db:seed` once against production (with the Turso variables in your local `.env`) to load the menu and create the admin account, then sign in at `/admin` and change the password.
+
+| Variable | Website | App |
+| --- | :-: | :-: |
+| `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | ✓ (read-only token) | ✓ |
+| `PUBLIC_APP_URL`, `PUBLIC_SITE_URL` | ✓ | ✓ |
+| `BETTER_AUTH_SECRET` | | ✓ |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | | ✓ |
+| `BLOB_READ_WRITE_TOKEN` | | ✓ |
+| `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_REPLY_TO` | | ✓ |
+| `WEBSITE_DEPLOY_HOOK_URL` | | ✓ |
+
+If the website can't reach the database during a build, the build fails on purpose and Vercel keeps the previous version live, rather than publishing stale prices.
+
+### Moving to Cloudflare later
+
+The code is written for that move:
+
+- **Database → D1.** Every query uses the driver-neutral Drizzle SQLite API and `db.batch()` (no interactive transactions, which D1 doesn't have). Swap `createDb` in `packages/db/src/client.ts` for `drizzle(env.DB)`, apply the same `packages/db/migrations` with `wrangler d1 migrations apply`, and copy the data across with `turso db shell <db> .dump`.
+- **Images → R2.** Uploads go through one interface in `apps/app/src/lib/storage.ts`; add an R2 driver there and set `PUBLIC_IMAGE_HOST` on the website so its build can fetch the images.
+- **App → Workers.** Replace `@astrojs/vercel` with `@astrojs/cloudflare`. Stripe is called with `fetch` and Web Crypto, and Resend over plain `fetch`, so neither needs Node.
+- **Website → Pages.** Unchanged; point the app's `WEBSITE_DEPLOY_HOOK_URL` at a Pages deploy hook.
+
+## The website
+
+### Edit the content
+
+The menu, prices and dish photos are edited in the ordering app's admin. Everything else lives in a few files:
 
 | File | What's in it |
 | --- | --- |
-| `src/data/site.ts` | Phone, address, opening hours, Uber Eats / DoorDash / Instagram / Facebook links, rating |
-| `src/data/menu.ts` | Every section, dish, price, description, dietary tag and badge |
-| `src/data/photos.ts` | Which photo is which, its alt text and crop focus |
-| `src/data/reviews.ts` | Google / Uber Eats / Facebook ratings and the quotes on the reviews section |
+| `apps/web/src/data/site.ts` | Phone, address, opening hours, ordering / Instagram / Facebook links, rating |
+| `apps/web/src/data/menu.ts` | Loads the menu from the database at build time (falls back to `packages/db/src/static-menu.ts` locally) |
+| `packages/brand/photos.ts` | Which bundled photo is which, its alt text and crop focus |
+| `apps/web/src/data/reviews.ts` | Google / Uber Eats / Facebook ratings and the quotes on the reviews section |
 
 - **Hours** drive the live "Open now · until 4pm" status (Melbourne time), the highlighted day in the hours table and Google's structured data.
 - **DoorDash**: paste the store URL into `links.doorDash` and a DoorDash row appears in the order section and footer.
-- **Photos**: drop a new `.jpg` into `src/assets/photos/`, register it in `photos.ts`, then reference its key from a menu item's `photo` field. Items with a photo get a hover preview on desktop and a thumbnail on mobile. Astro generates AVIF/WebP at the right sizes on build.
+- **Photos**: upload a photo to a dish in Admin → Menu, and the website picks it up on the next rebuild. Astro generates AVIF/WebP at the right sizes on build either way.
 - **Ratings**: the Google figure in `reviews.ts` came from a third-party aggregator, not Google. Copy the real star rating and review count from your Google Business Profile before launch, and refresh all three platforms every few months.
 - **Quotes**: the quotes are real published words about the cafe, credited to where they appeared. Swap in favourite Google reviews any time.
 - **Since**: `site.since` (2016) is the earliest press found online. Change it if the cafe opened earlier.
-- **Domain**: set `site` in `astro.config.mjs` and `url` in `site.ts` to the real domain before launch.
+- **Domain**: set `site` in `apps/web/astro.config.mjs` and `url` in `site.ts` to the real domain before launch.
 
-## Pages
+### Pages
 
 | Route | What's on it |
 | --- | --- |
 | `/` | Hero with the slash cut, marquee, the short version, the cut, signatures, reviews, an index of the other pages, order, visit |
-| `/menu/` | Every dish with a sticky section index, live counter, V / GFO filters and photo previews, then ordering |
+| `/menu/` | Every dish (from the database) with a sticky section index, live counter, V / GFO filters and photo previews, then ordering |
 | `/about/` | The story statement, numbers that count up, four values as cards that stack while you scroll, a day at the cafe from first pour to last call, the coffee |
 | `/reviews/` | Google rating with stars that fill in, Uber Eats and Facebook scores, real quotes, a pull quote and a "leave a review" panel |
-| `/visit/` | Address, live hours, ordering, and an FAQ (halal, gluten-free, kids, parking, bookings) with FAQPage structured data |
+| `/visit/` | Address, live hours, ordering, and an FAQ (halal, gluten-free, kids, parking, bookings, table ordering) with FAQPage structured data |
 | `/404` | Not on the menu |
 
 Every inner page opens with the same header: breadcrumb, live open status, a huge two-line headline with a food photo set into it, and a plate cut along the slash. Moving between pages uses a cross-document view transition, so the next page slices in along the slash. It is pure CSS with no router JavaScript, and browsers without support simply navigate.
 
 On every page, mobile gets a floating Call / Menu / Order bar. On phones the home hero fits one screen: wordmark, one-line lede and the two buttons on top, with the photo filling the bottom under a slanted edge.
 
-## The 3D
+### The 3D
 
 - **Coffee beans (home hero).** Roasted beans fall in slow motion behind the "serranos cafe" wordmark and bounce off the /. On desktop that wall slides with the cut as you scroll. On phones they land on the photo's slanted top edge and roll off. The pointer pushes them around and a tap knocks them away.
 - **Physics.** Bounces decay with real restitution and friction. Contact uses each bean's actual oriented shape, so beans rock and roll on the edge rather than hovering. Beans at a similar depth knock into each other.
@@ -54,7 +136,7 @@ On every page, mobile gets a floating Call / Menu / Order bar. On phones the hom
 - **No GPU, no beans.** On software renderers (SwiftShader, llvmpipe) the scene bows out and the hero stays static. Lighthouse and PageSpeed run without a GPU, so they score the static hero. Real visitors with a GPU get the beans.
 - **CSS 3D.** Section headings flip up off their baseline. The signature cards sit straight, and on hover they tilt toward the pointer with a moving highlight. The footer words stand up as they arrive.
 
-## Performance and accessibility
+### Performance and accessibility
 
 Lighthouse 13.6 (local production build): **100 · 100 · 100 · 100 on every page, mobile and desktop.**
 
@@ -64,17 +146,13 @@ Lighthouse 13.6 (local production build): **100 · 100 · 100 · 100 on every pa
 - The hero intro is pure CSS and touches only transforms and clip-paths, so it never shifts layout.
 - `prefers-reduced-motion` turns off smooth scrolling, pinning and reveals, and the beans render as a single still frame. The page stays fully usable.
 - With JavaScript disabled everything is still readable and every link works. If the script fails to boot, the page falls back to its static state after 4 seconds.
-- `CafeOrCoffeeShop` structured data includes the address, geo, hours, order action and the full menu with prices, ready for Google rich results.
-
-## Deploy
-
-`dist/` is plain static files. Netlify, Vercel or Cloudflare Pages all work with build command `npm run build` and output directory `dist`.
+- `CafeOrCoffeeShop` structured data includes the address, geo, hours, order actions (pickup and Uber Eats) and the full menu with prices, ready for Google rich results.
 
 ## Content sources and things to confirm with the owner
 
 - **Photos** come from the cafe's own Instagram posts (@serranoscafe). Ask the owner for the originals at full resolution before launch.
 - **The logo** is rebuilt in type (Young Serif plus the slash). Swap in their vector file if they have one.
-- **Prices** come from the cafe's Uber Eats listing (November 2026). Delivery-app prices are often marked up, so confirm in-store prices.
+- **Prices** were seeded from the cafe's Uber Eats listing (November 2026). Delivery-app prices are often marked up: confirm in-store prices and fix them in Admin → Menu before taking orders.
 - **Descriptions** for the burgers, schnitzel, parma, steak and kids items were written from the dish names. Have the owner check them.
 - **Hours** differ between sources. This site uses Mon–Fri 7–4, Sat 7:30–3, Sun 8–3. Instagram says Mon–Fri 7–3:30 and Sat–Sun 8–3, and Uber Eats says 8–3 daily.
 - **Phone**: (03) 9731 6233 is used throughout. The Uber Eats listing also shows a mobile, +61 423 825 750.

@@ -1,0 +1,29 @@
+{
+  "name": "@serranos/db",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Database schema and queries shared by the website build and the ordering app. SQLite dialect: Turso today, Cloudflare D1 later.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": "./src/schema.ts",
+    "./client": "./src/client.ts",
+    "./menu": "./src/menu.ts",
+    "./money": "./src/money.ts",
+    "./tokens": "./src/tokens.ts",
+    "./static-menu": "./src/static-menu.ts"
+  },
+  "scripts": {
+    "generate": "drizzle-kit generate",
+    "migrate": "node --env-file-if-exists=../../.env scripts/migrate.ts",
+    "seed": "node --env-file-if-exists=../../.env scripts/seed.ts",
+    "studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "drizzle-orm": "^0.45.4"
+  },
+  "devDependencies": {
+    "drizzle-kit": "^0.31.11"
+  }
+}

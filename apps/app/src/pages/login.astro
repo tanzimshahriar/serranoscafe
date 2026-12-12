@@ -1,0 +1,62 @@
+---
+import Shop from '../layouts/Shop.astro';
+import AuthCard from '../components/AuthCard.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { auth, forwardCookies, isStaff, safeNext } from '../lib/auth';
+import { str } from '../lib/http';
+import { throttle } from '../lib/throttle';
+
+const next = safeNext(Astro.url.searchParams.get('next'), '');
+const user = Astro.locals.user;
+if (user) return Astro.redirect(next || (isStaff(user) ? '/admin' : '/account'), 303);
+
+let error = '';
+let email = '';
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	email = str(fd, 'email', 254).toLowerCase();
+	const password = str(fd, 'password', 128);
+	const allowed =
+		(await throttle('login-ip', Astro.clientAddress, 20, 600)) && (await throttle('login-email', email, 8, 600));
+	if (!allowed) {
+		error = 'Too many attempts. Wait a few minutes and try again.';
+	} else {
+		try {
+			const { headers, response } = await auth.api.signInEmail({
+				body: { email, password, rememberMe: true },
+				headers: Astro.request.headers,
+				returnHeaders: true,
+			});
+			const role = (response.user as { role?: string }).role;
+			const res = Astro.redirect(next || (role === 'admin' || role === 'staff' ? '/admin' : '/account'), 303);
+			const out = new Response(null, res);
+			forwardCookies(headers, out.headers);
+			return out;
+		} catch {
+			// Same message whether the email exists or not.
+			error = 'That email and password don’t match.';
+		}
+	}
+	Astro.response.status = 400;
+}
+---
+
+<Shop title="Sign in · Serranos">
+	<AuthCard eyebrow="Welcome back" title="Sign in." lede="Your orders, your details, and the back office for staff.">
+		{error && <p class="notice notice--error" role="alert"><Icon name="close" /> {error}</p>}
+		<form method="post" class="stack">
+			<label class="field">
+				<span>Email</span>
+				<input type="email" name="email" value={email} autocomplete="email" required maxlength="254" autofocus />
+			</label>
+			<label class="field">
+				<span>Password</span>
+				<input type="password" name="password" autocomplete="current-password" required maxlength="128" />
+			</label>
+			<button class="btn btn--block" type="submit">Sign in <Icon name="arrow" /></button>
+			<a class="link small muted" href="/forgot">Forgot your password?</a>
+		</form>
+		<p slot="foot">New here? <a href={`/signup${next ? `?next=${encodeURIComponent(next)}` : ''}`}>Create an account</a></p>
+	</AuthCard>
+</Shop>

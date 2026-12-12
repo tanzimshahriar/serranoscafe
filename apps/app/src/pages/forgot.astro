@@ -1,0 +1,51 @@
+---
+import Shop from '../layouts/Shop.astro';
+import AuthCard from '../components/AuthCard.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { auth } from '../lib/auth';
+import { str } from '../lib/http';
+import { throttle } from '../lib/throttle';
+
+let sent = false;
+let error = '';
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const email = str(fd, 'email', 254).toLowerCase();
+	if (!(await throttle('forgot-ip', Astro.clientAddress, 5, 900)) || !(await throttle('forgot-email', email, 3, 3600))) {
+		error = 'Too many requests. Try again in a little while.';
+	} else {
+		try {
+			await auth.api.requestPasswordReset({ body: { email, redirectTo: '/reset' }, headers: Astro.request.headers });
+		} catch (err) {
+			console.error('password reset request failed', err);
+		}
+		// Same answer whether or not the account exists.
+		sent = true;
+	}
+}
+---
+
+<Shop title="Reset your password · Serranos">
+	<AuthCard
+		eyebrow="Password"
+		title={sent ? 'Check your inbox.' : 'Forgot it?'}
+		lede={sent
+			? 'If there’s an account for that email, a reset link is on its way. It works for 30 minutes.'
+			: 'Enter your email and we’ll send you a link to choose a new one.'}
+	>
+		{error && <p class="notice notice--error" role="alert">{error}</p>}
+		{
+			!sent && (
+				<form method="post" class="stack">
+					<label class="field">
+						<span>Email</span>
+						<input type="email" name="email" autocomplete="email" required maxlength="254" />
+					</label>
+					<button class="btn btn--block" type="submit">Send reset link <Icon name="arrow" /></button>
+				</form>
+			)
+		}
+		<p slot="foot"><a href="/login">Back to sign in</a></p>
+	</AuthCard>
+</Shop>

@@ -1,0 +1,220 @@
+---
+/** Print-ready table cards: two per A4 page (cut along the slash), or one per table. */
+import { asc, eq, inArray } from 'drizzle-orm';
+import { Font } from 'astro:assets';
+import '../../../styles/app.css';
+import Logo from '@serranos/brand/Logo.astro';
+import { diningTables } from '@serranos/db/schema';
+import { getDb } from '../../../lib/db';
+import { qrSvg, tableUrl } from '../../../lib/qr';
+
+const ids = (Astro.url.searchParams.get('ids') ?? '').split(',').filter((id) => /^[0-9a-f-]{36}$/.test(id)).slice(0, 200);
+const db = getDb();
+const tables = await db
+	.select()
+	.from(diningTables)
+	.where(ids.length ? inArray(diningTables.id, ids) : eq(diningTables.active, true))
+	.orderBy(asc(diningTables.sortOrder), asc(diningTables.label));
+const codes = await Promise.all(tables.map((t) => qrSvg(tableUrl(t.token))));
+---
+
+<!doctype html>
+<html lang="en-AU">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="robots" content="noindex, nofollow" />
+		<title>Table QR cards · Serranos</title>
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<Font cssVariable="--font-display" preload />
+		<Font cssVariable="--font-body" />
+		<Font cssVariable="--font-mono" />
+	</head>
+	<body>
+		<header class="toolbar">
+			<p><strong>{tables.length} card{tables.length === 1 ? '' : 's'}</strong> · A4, two per page. Print at 100% scale.</p>
+			<button class="btn btn--sm" type="button" data-print>Print</button>
+		</header>
+		<main class="sheet">
+			{
+				tables.map((t, i) => (
+					<section class="qcard">
+						<div class="qcard__top">
+							<Logo />
+							<span class="qcard__label">Table</span>
+						</div>
+						<p class="qcard__no">{t.label}</p>
+						<div class="qcard__qr" set:html={codes[i]} />
+						<div class="qcard__foot">
+							<p class="qcard__cta">
+								Scan to order<span class="slash-glyph" aria-hidden="true" />pay
+							</p>
+							<p class="qcard__small">Open your camera, point it at the code. We’ll bring it over. 100% halal.</p>
+						</div>
+					</section>
+				))
+			}
+		</main>
+		<script>
+			document.querySelector('[data-print]')?.addEventListener('click', () => print());
+		</script>
+	</body>
+</html>
+
+<style>
+	body {
+		background: var(--paper-3);
+	}
+
+	.toolbar {
+		position: sticky;
+		top: 0;
+		z-index: 2;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 12px 20px;
+		background: var(--ink);
+		color: var(--paper);
+	}
+
+	.toolbar .btn {
+		--btn-bg: var(--timber-2);
+		--btn-fg: var(--ink);
+	}
+
+	.sheet {
+		display: grid;
+		justify-content: center;
+		gap: 24px;
+		padding: 24px;
+	}
+
+	.qcard {
+		position: relative;
+		width: 148mm;
+		height: 138mm;
+		display: grid;
+		grid-template-columns: 1fr auto;
+		grid-template-rows: auto 1fr auto;
+		gap: 4mm 8mm;
+		padding: 10mm 12mm;
+		background: var(--paper);
+		color: var(--ink);
+		overflow: hidden;
+		break-inside: avoid;
+		print-color-adjust: exact;
+		-webkit-print-color-adjust: exact;
+	}
+
+	/* The logo's slash, as a timber cut across the card. */
+	.qcard::before {
+		content: '';
+		position: absolute;
+		left: 42%;
+		top: -10%;
+		width: 3mm;
+		height: 130%;
+		background: var(--timber-2);
+		transform: rotate(var(--slash));
+		opacity: 0.9;
+	}
+
+	.qcard > * {
+		position: relative;
+	}
+
+	.qcard__top {
+		grid-column: 1 / -1;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+	}
+
+	.qcard__top :global(.logo) {
+		font-size: 6mm;
+	}
+
+	.qcard__label {
+		font-family: var(--font-mono);
+		font-size: 3.4mm;
+		letter-spacing: 0.12em;
+		text-transform: uppercase;
+	}
+
+	.qcard__no {
+		align-self: center;
+		font-family: var(--font-display);
+		font-size: 44mm;
+		line-height: 0.8;
+		letter-spacing: -0.05em;
+	}
+
+	.qcard__qr {
+		align-self: center;
+		width: 58mm;
+		height: 58mm;
+		padding: 4mm;
+		background: var(--paper);
+		border-radius: 4mm;
+		box-shadow: 0 0 0 0.4mm var(--ink);
+	}
+
+	.qcard__qr :global(svg) {
+		width: 100%;
+		height: 100%;
+	}
+
+	.qcard__foot {
+		grid-column: 1 / -1;
+		margin: 0 -12mm -10mm;
+		padding: 4mm 12mm 10mm !important;
+		background: var(--paper);
+		display: grid;
+		gap: 2mm;
+		padding-top: 4mm;
+		border-top: 0.3mm solid var(--ink);
+	}
+
+	.qcard__cta {
+		font-family: var(--font-display);
+		font-size: 9mm;
+		line-height: 1;
+		letter-spacing: -0.02em;
+	}
+
+	.qcard__cta .slash-glyph {
+		background: var(--timber);
+	}
+
+	.qcard__small {
+		font-size: 3.4mm;
+		color: var(--muted);
+	}
+
+	@page {
+		size: A4;
+		margin: 6mm;
+	}
+
+	@media print {
+		body {
+			background: white;
+		}
+
+		.toolbar {
+			display: none;
+		}
+
+		.sheet {
+			padding: 0;
+			gap: 0;
+			grid-auto-rows: 142mm;
+		}
+
+		.qcard {
+			box-shadow: 0 0 0 0.2mm var(--paper-3);
+		}
+	}
+</style>

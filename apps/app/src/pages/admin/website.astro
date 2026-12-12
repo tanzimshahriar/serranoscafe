@@ -1,0 +1,102 @@
+---
+/** The static website bakes in menu and prices at build time. This page shows and triggers rebuilds. */
+import Admin from '../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { PUBLIC_SITE_URL } from 'astro:env/server';
+import { afterPost, fail, ok, readFlash, type Flash } from '../../lib/http';
+import { deployConfigured, rebuildWebsite } from '../../lib/deploy';
+import { getSetting } from '../../lib/settings';
+import { when } from '../../lib/time';
+
+const user = Astro.locals.user!;
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const result = await rebuildWebsite(user, 'Manual rebuild');
+	flash = result.ok ? ok('Rebuild started. The website updates in about 2 minutes.') : fail(result.error ?? 'Rebuild failed.');
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const site = await getSetting('website');
+---
+
+<Admin title="Website" eyebrow={new URL(PUBLIC_SITE_URL).host} flash={flash} refresh>
+	<a slot="actions" class="btn btn--sm btn--ghost" href={PUBLIC_SITE_URL} target="_blank" rel="noopener">Open website <Icon name="arrow" /></a>
+
+	<div class="site" id="site" data-region>
+		<section class="card stack">
+			<h2>How it works</h2>
+			<p class="muted">
+				The website is a static site: fast everywhere, nothing to hack. Prices, dishes and photos are baked in when it’s built. Whenever you change the menu here,
+				a rebuild starts automatically and the site has the new menu about two minutes later. The ordering app always shows changes straight away.
+			</p>
+			{
+				deployConfigured() ? (
+					<form method="post" data-enhance>
+						<button class="btn" type="submit"><Icon name="refresh" /> Rebuild the website now</button>
+					</form>
+				) : (
+					<p class="notice small">
+						Automatic rebuilds are off. In Vercel, open the website project → Settings → Git → Deploy Hooks, create a hook for the production branch, and put its
+						URL in this app’s WEBSITE_DEPLOY_HOOK_URL.
+					</p>
+				)
+			}
+		</section>
+
+		<section class="card stack">
+			<h2>Last rebuild</h2>
+			{
+				site.lastDeployAt ? (
+					<dl class="facts">
+						<dt>When</dt><dd>{when(new Date(site.lastDeployAt))}</dd>
+						<dt>Why</dt><dd>{site.lastDeployReason}</dd>
+						<dt>By</dt><dd>{site.lastDeployBy}</dd>
+						<dt>Result</dt>
+						<dd>
+							<span class:list={['pill', site.lastDeployOk ? 'pill--ok' : 'pill--danger']}>{site.lastDeployOk ? 'Started' : 'Failed'}</span>
+							{site.lastDeployError && <span class="small muted"> {site.lastDeployError}</span>}
+						</dd>
+					</dl>
+				) : (
+					<p class="muted">No rebuilds from here yet.</p>
+				)
+			}
+			<p class="small muted">“Started” means Vercel accepted the build. Check the website project’s Deployments tab for build progress.</p>
+		</section>
+	</div>
+</Admin>
+
+<style>
+	.site {
+		display: grid;
+		grid-template-columns: 1.3fr 1fr;
+		gap: 20px;
+		align-items: start;
+	}
+
+	.facts {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 10px 18px;
+	}
+
+	.facts dt {
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+
+	.facts dd {
+		margin: 0;
+	}
+
+	@media (max-width: 900px) {
+		.site {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

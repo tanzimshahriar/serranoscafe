@@ -1,0 +1,58 @@
+---
+/**
+ * Newsletter sign-up page. The website's footer form posts JSON to /api/subscribe; without
+ * JavaScript it falls back to a GET here (email prefilled), and this same-origin form finishes it.
+ */
+import Shop from '../../layouts/Shop.astro';
+import AuthCard from '../../components/AuthCard.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { PUBLIC_SITE_URL } from 'astro:env/server';
+import { EMAIL_RE, normalizeEmail, requestSubscription } from '../../lib/newsletter';
+import { throttle } from '../../lib/throttle';
+import { str } from '../../lib/http';
+
+Astro.response.headers.set('cache-control', 'no-store');
+let email = (Astro.url.searchParams.get('email') ?? '').slice(0, 254);
+let error = '';
+let done = false;
+
+if (Astro.request.method === 'POST') {
+	const form = await Astro.request.formData();
+	email = normalizeEmail(str(form, 'email', 254));
+	if (str(form, 'company', 100)) done = true; // honeypot
+	else if (!EMAIL_RE.test(email)) error = 'That email doesn’t look right.';
+	else if (!(await throttle('subscribe', Astro.clientAddress, 6, 3600))) error = 'Too many tries. Please try later.';
+	else {
+		try {
+			await requestSubscription({ email, source: 'website' });
+			done = true;
+		} catch (err) {
+			console.error('subscribe failed', err);
+			error = 'We couldn’t sign you up just now. Please try again.';
+		}
+	}
+	if (error) Astro.response.status = 400;
+}
+---
+
+<Shop title="Newsletter · Serranos">
+	{
+		done ? (
+			<AuthCard eyebrow="Newsletter" title="Check your inbox." lede="We’ve sent a link to confirm it’s you. Tap it and you’re on the list.">
+				<a class="btn btn--block" href={PUBLIC_SITE_URL}>Back to Serranos <Icon name="arrow" /></a>
+			</AuthCard>
+		) : (
+			<AuthCard eyebrow="Newsletter" title="New dishes, first." lede="Specials, new plates and the odd bit of news. A couple of emails a month at most, and one tap to leave.">
+				{error && <p class="notice notice--error" role="alert"><Icon name="close" /> {error}</p>}
+				<form method="post" class="stack">
+					<label class="field">
+						<span>Email</span>
+						<input type="email" name="email" value={email} autocomplete="email" required maxlength="254" autofocus />
+					</label>
+					<input type="text" name="company" tabindex="-1" autocomplete="off" hidden aria-hidden="true" />
+					<button class="btn btn--block" type="submit">Sign me up <Icon name="arrow" /></button>
+				</form>
+			</AuthCard>
+		)
+	}
+</Shop>

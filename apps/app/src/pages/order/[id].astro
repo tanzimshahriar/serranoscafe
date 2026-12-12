@@ -1,0 +1,333 @@
+---
+/**
+ * The customer's order tracker. The URL is the receipt: an unguessable id, shared with no one
+ * else. It refreshes only when the customer taps Refresh (or reloads).
+ */
+import Shop from '../../layouts/Shop.astro';
+import Flash from '../../components/Flash.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { formatMoney } from '@serranos/db/money';
+import { getOrder, markPaidFromStripe, startCheckout, STATUS_LABEL } from '../../lib/orders';
+import { getStripe, stripeConfigured } from '../../lib/stripe';
+import { getSetting } from '../../lib/settings';
+import { fail, readFlash, type Flash as FlashT } from '../../lib/http';
+import { clock } from '../../lib/time';
+import { getDb } from '../../lib/db';
+import { diningTables } from '@serranos/db/schema';
+import { eq } from 'drizzle-orm';
+
+Astro.response.headers.set('cache-control', 'private, no-store');
+Astro.response.headers.set('referrer-policy', 'no-referrer');
+
+const id = Astro.params.id ?? '';
+let found = await getOrder(id);
+if (!found) {
+	Astro.response.status = 404;
+}
+let flash: FlashT | null = readFlash(Astro.url);
+
+// Back from Stripe: confirm the payment right away instead of waiting for the webhook.
+const sessionId = Astro.url.searchParams.get('session_id');
+if (found && sessionId && found.order.paymentStatus !== 'paid' && stripeConfigured()) {
+	try {
+		const session = await getStripe().checkout.sessions.retrieve(sessionId);
+		if (session.client_reference_id === found.order.id) {
+			await markPaidFromStripe(session);
+			found = await getOrder(id);
+		}
+	} catch (err) {
+		console.error('stripe session check failed', err);
+	}
+}
+
+if (found && Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	if (fd.get('intent') === 'pay' && found.order.status === 'pending_payment' && stripeConfigured()) {
+		try {
+			return Astro.redirect(await startCheckout(found.order, found.items), 303);
+		} catch (err) {
+			console.error('stripe retry failed', err);
+			flash = fail('We couldn’t open the payment page. Please try again.');
+		}
+	}
+}
+
+const [ordering, tableRow] = await Promise.all([
+	getSetting('ordering'),
+	found?.order.tableId
+		? getDb().select({ token: diningTables.token, active: diningTables.active }).from(diningTables).where(eq(diningTables.id, found.order.tableId))
+		: Promise.resolve([]),
+]);
+const menuHref = tableRow[0]?.active ? `/t/${tableRow[0].token}` : '/';
+const steps = ['received', 'preparing', 'ready', 'completed'] as const;
+const order = found?.order;
+const stepIndex = order ? steps.indexOf(order.status as (typeof steps)[number]) : -1;
+const cancelledReturn = Astro.url.searchParams.get('cancelled') === '1';
+
+const headline = !order
+	? ''
+	: order.status === 'pending_payment'
+		? 'Almost there.'
+		: order.status === 'received'
+			? 'We’ve got it.'
+			: order.status === 'preparing'
+				? 'On the pass.'
+				: order.status === 'ready'
+					? order.type === 'pickup'
+						? 'Ready for you.'
+						: 'Coming over.'
+					: order.status === 'completed'
+						? 'Enjoy.'
+						: 'Cancelled.';
+
+const detail = !order
+	? ''
+	: order.status === 'pending_payment'
+		? 'Your order reaches the kitchen as soon as it’s paid.'
+		: order.status === 'cancelled'
+			? 'This order was cancelled. If that’s a surprise, have a word with us at the counter.'
+			: order.type === 'pickup'
+				? order.status === 'ready'
+					? 'Come grab it from the counter. Give them your name and order number.'
+					: `It’ll be ready at the counter in about ${ordering.pickupMinutes} minutes.`
+				: `We’ll bring it to table ${order.tableLabel}.`;
+---
+
+<Shop title={order ? `Order #${order.number} · Serranos` : 'Order not found · Serranos'} context={order ? (order.type === 'dine_in' ? `Table ${order.tableLabel}` : 'Pickup') : null}>
+	{
+		!order || !found ? (
+			<section class="track">
+				<p class="label">Order</p>
+				<h1 class="title">We can’t find that order.</h1>
+				<p class="muted">Check the link, or ask us at the counter.</p>
+				<a class="btn" href="/">Back to the menu <Icon name="arrow" /></a>
+			</section>
+		) : (
+			<section class="track" id="order" data-region>
+				<div class="spread">
+					<p class="label track__eyebrow">
+						Order <span class="num">#{order.number}</span> · {clock(order.createdAt)}
+					</p>
+					<button type="button" class="btn btn--sm btn--ghost" data-refresh>
+						<Icon name="refresh" /> Refresh
+					</button>
+				</div>
+
+				<div class="track__head">
+					<p class="track__no num" aria-hidden="true">
+						{String(order.number).padStart(2, '0')}
+					</p>
+					<div class="stack" style="--gap:10px">
+						<h1 class="track__title">{headline}</h1>
+						<p class="muted">{detail}</p>
+					</div>
+				</div>
+
+				{cancelledReturn && order.status === 'pending_payment' && (
+					<p class="notice">Payment wasn’t finished. Your order is saved: pay below when you’re ready.</p>
+				)}
+
+				{order.status === 'pending_payment' ? (
+					<form method="post" class="cluster">
+						<input type="hidden" name="intent" value="pay" />
+						<button class="btn btn--timber" type="submit">
+							Pay {formatMoney(order.totalCents)} <Icon name="arrow" />
+						</button>
+						<a class="link small muted" href={menuHref}>Back to the menu</a>
+					</form>
+				) : order.status !== 'cancelled' ? (
+					<ol class="steps" aria-label="Progress">
+						{steps.map((s, i) => (
+							<li class="steps__item" data-state={i < stepIndex ? 'done' : i === stepIndex ? 'now' : 'next'} aria-current={i === stepIndex ? 'step' : undefined}>
+								<span class="steps__dot" aria-hidden="true">
+									{i < stepIndex && <Icon name="check" />}
+								</span>
+								<span class="steps__label">{s === 'completed' ? (order.type === 'pickup' ? 'Collected' : 'Served') : STATUS_LABEL[s]}</span>
+							</li>
+						))}
+					</ol>
+				) : null}
+
+				<div class="card stack track__receipt">
+					<div class="spread">
+						<h2>Your order</h2>
+						<span class={`pill ${order.paymentStatus === 'paid' ? 'pill--ok' : order.paymentStatus === 'refunded' ? 'pill--line' : 'pill--warn'}`}>
+							{order.paymentStatus === 'paid' ? 'Paid' : order.paymentStatus === 'refunded' ? 'Refunded' : order.status === 'pending_payment' ? 'Not paid yet' : 'Pay at counter'}
+						</span>
+					</div>
+					<ul class="receipt">
+						{found.items.map((item) => (
+							<li>
+								<span class="num receipt__qty">{item.quantity}×</span>
+								<span>
+									{item.name}
+									{item.note && <span class="receipt__note">{item.note}</span>}
+								</span>
+								<span class="num">{formatMoney(item.lineTotalCents)}</span>
+							</li>
+						))}
+					</ul>
+					{order.notes && <p class="notice small">“{order.notes}”</p>}
+					<div class="spread receipt__total">
+						<span>Total</span>
+						<span class="num">{formatMoney(order.totalCents)}</span>
+					</div>
+				</div>
+
+				<div class="cluster">
+					<a class="btn btn--sm btn--ghost" href={menuHref}>Order something else</a>
+					<span class="small muted">Bookmark this page to check on your order.</span>
+				</div>
+			</section>
+		)
+	}
+	<div id="flash" data-region><Flash flash={flash} /></div>
+</Shop>
+
+<style>
+	.track {
+		display: grid;
+		gap: clamp(20px, 3vw, 32px);
+		max-width: 720px;
+		margin-inline: auto;
+		padding: clamp(28px, 6vw, 64px) var(--gutter) 96px;
+	}
+
+	.track__eyebrow {
+		color: var(--timber-text);
+	}
+
+	.track__head {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		align-items: center;
+		gap: clamp(16px, 4vw, 36px);
+	}
+
+	.track__no {
+		font-family: var(--font-display);
+		font-size: clamp(5rem, 3rem + 10vw, 10rem);
+		line-height: 0.8;
+		letter-spacing: -0.06em;
+		color: var(--ink);
+		position: relative;
+		padding-right: 0.2em;
+	}
+
+	.track__no::after {
+		content: '';
+		position: absolute;
+		right: 0;
+		top: 8%;
+		width: max(2px, 0.03em);
+		height: 84%;
+		background: var(--timber);
+		transform: rotate(var(--slash));
+	}
+
+	.track__title {
+		font-size: var(--step-3);
+		letter-spacing: -0.035em;
+	}
+
+	/* ------------------------------------------------------------ steps */
+
+	.steps {
+		display: grid;
+		grid-template-columns: repeat(4, 1fr);
+		gap: 6px;
+	}
+
+	.steps__item {
+		position: relative;
+		display: grid;
+		gap: 10px;
+		padding-top: 4px;
+	}
+
+	.steps__item::before {
+		content: '';
+		position: absolute;
+		top: 17px;
+		left: 34px;
+		right: -6px;
+		height: 2px;
+		background: var(--paper-3);
+	}
+
+	.steps__item:last-child::before {
+		display: none;
+	}
+
+	.steps__item[data-state='done']::before {
+		background: var(--ink);
+	}
+
+	.steps__dot {
+		position: relative;
+		z-index: 1;
+		display: grid;
+		place-items: center;
+		width: 28px;
+		height: 28px;
+		border-radius: 50%;
+		background: var(--paper-3);
+		color: var(--paper);
+	}
+
+	.steps__dot :global(.btn__icon) {
+		width: 15px;
+		height: 15px;
+	}
+
+	.steps__item[data-state='done'] .steps__dot {
+		background: var(--ink);
+	}
+
+	.steps__item[data-state='now'] .steps__dot {
+		background: var(--timber-2);
+		box-shadow: 0 0 0 6px color-mix(in oklab, var(--timber-2) 30%, transparent);
+	}
+
+	.steps__label {
+		font-family: var(--font-mono);
+		font-size: 0.7rem;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+
+	.steps__item[data-state='now'] .steps__label {
+		color: var(--ink);
+	}
+
+	/* ---------------------------------------------------------- receipt */
+
+	.receipt {
+		display: grid;
+		border-top: 1px solid var(--line);
+	}
+
+	.receipt li {
+		display: grid;
+		grid-template-columns: 2.4rem 1fr auto;
+		gap: 10px;
+		padding: 12px 0;
+		border-bottom: 1px dashed var(--line);
+	}
+
+	.receipt__qty {
+		color: var(--timber-text);
+	}
+
+	.receipt__note {
+		display: block;
+		color: var(--muted);
+		font-size: 0.86rem;
+	}
+
+	.receipt__total {
+		font-weight: 600;
+		font-size: 1.15rem;
+	}
+</style>

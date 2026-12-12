@@ -1,0 +1,52 @@
+---
+import Shop from '../layouts/Shop.astro';
+import AuthCard from '../components/AuthCard.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { auth } from '../lib/auth';
+import { str } from '../lib/http';
+
+const token = Astro.url.searchParams.get('token') ?? '';
+const linkError = Astro.url.searchParams.get('error');
+let error = linkError ? 'That link has expired or was already used. Ask for a new one.' : '';
+let done = false;
+
+if (Astro.request.method === 'POST' && token) {
+	const fd = await Astro.request.formData();
+	const password = str(fd, 'password', 128);
+	if (password.length < 10) error = 'Use at least 10 characters.';
+	else if (password !== str(fd, 'confirm', 128)) error = 'The two passwords don’t match.';
+	else {
+		try {
+			await auth.api.resetPassword({ body: { newPassword: password, token }, headers: Astro.request.headers });
+			done = true;
+		} catch {
+			error = 'That link has expired or was already used. Ask for a new one.';
+		}
+	}
+}
+---
+
+<Shop title="Choose a new password · Serranos">
+	<AuthCard eyebrow="Password" title={done ? 'All set.' : 'New password.'} lede={done ? 'Your password is changed and you’ve been signed out everywhere else.' : undefined}>
+		{error && <p class="notice notice--error" role="alert">{error}</p>}
+		{
+			done ? (
+				<a class="btn btn--block" href="/login">Sign in <Icon name="arrow" /></a>
+			) : token && !linkError ? (
+				<form method="post" class="stack">
+					<label class="field">
+						<span>New password</span>
+						<input type="password" name="password" autocomplete="new-password" required minlength="10" maxlength="128" />
+					</label>
+					<label class="field">
+						<span>Again</span>
+						<input type="password" name="confirm" autocomplete="new-password" required minlength="10" maxlength="128" />
+					</label>
+					<button class="btn btn--block" type="submit">Save password <Icon name="arrow" /></button>
+				</form>
+			) : (
+				<a class="btn btn--block" href="/forgot">Get a new link <Icon name="arrow" /></a>
+			)
+		}
+	</AuthCard>
+</Shop>

@@ -1,0 +1,221 @@
+---
+/** Tables and their QR codes. A table's code holds a secret token; "New code" retires the old card. */
+import { asc, eq } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { diningTables } from '@serranos/db/schema';
+import { randomToken } from '@serranos/db/tokens';
+import { getDb } from '../../../lib/db';
+import { afterPost, bool, fail, int, ok, readFlash, str, type Flash } from '../../../lib/http';
+import { audit } from '../../../lib/audit';
+import { qrSvg, tableUrl } from '../../../lib/qr';
+
+const user = Astro.locals.user!;
+const db = getDb();
+let flash: Flash | null = readFlash(Astro.url);
+
+const labelOk = (s: string) => /^[\w .#'-]{1,20}$/.test(s);
+const sortFor = (label: string) => (Number.isFinite(Number(label)) ? Number(label) * 10 : 100_000);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+	const id = str(fd, 'id', 40);
+	try {
+		if (intent === 'add') {
+			const label = str(fd, 'label', 20);
+			if (!labelOk(label)) flash = fail('Use a short name like 12 or Window 2.');
+			else {
+				const seats = int(fd, 'seats', 1, 50, 0) || null;
+				const [row] = await db.insert(diningTables).values({ label, seats, token: randomToken(), sortOrder: sortFor(label) }).returning();
+				await audit(user, 'table.create', 'table', row.id, { label });
+				flash = ok(`Table ${label} added.`);
+			}
+		} else if (intent === 'bulk') {
+			const from = int(fd, 'from', 1, 500, 1);
+			const to = int(fd, 'to', 1, 500, from);
+			if (to < from || to - from > 99) flash = fail('Add up to 100 tables at a time, low number first.');
+			else {
+				const existing = new Set((await db.select({ label: diningTables.label }).from(diningTables)).map((t) => t.label));
+				const rows = Array.from({ length: to - from + 1 }, (_, i) => String(from + i))
+					.filter((l) => !existing.has(l))
+					.map((label) => ({ label, token: randomToken(), sortOrder: sortFor(label) }));
+				if (rows.length) await db.insert(diningTables).values(rows);
+				await audit(user, 'table.bulk_create', 'table', null, { from, to, added: rows.length });
+				flash = ok(rows.length ? `Added ${rows.length} table${rows.length === 1 ? '' : 's'}.` : 'Those tables already exist.');
+			}
+		} else if (intent === 'update') {
+			const label = str(fd, 'label', 20);
+			if (!labelOk(label)) flash = fail('Use a short name like 12 or Window 2.');
+			else {
+				const seats = int(fd, 'seats', 1, 50, 0) || null;
+				const active = bool(fd, 'active');
+				await db.update(diningTables).set({ label, seats, active, sortOrder: sortFor(label) }).where(eq(diningTables.id, id));
+				await audit(user, 'table.update', 'table', id, { label, seats, active });
+				flash = ok(`Table ${label} saved.`);
+			}
+		} else if (intent === 'active') {
+			const active = bool(fd, 'active');
+			const [row] = await db.update(diningTables).set({ active }).where(eq(diningTables.id, id)).returning();
+			if (row) {
+				await audit(user, active ? 'table.enable' : 'table.disable', 'table', id, { label: row.label });
+				flash = ok(active ? `Table ${row.label} is taking orders.` : `Table ${row.label} paused: its QR code won’t order.`);
+			}
+		} else if (intent === 'regenerate') {
+			const [row] = await db.update(diningTables).set({ token: randomToken() }).where(eq(diningTables.id, id)).returning();
+			if (row) {
+				await audit(user, 'table.new_code', 'table', id, { label: row.label });
+				flash = ok(`New code for table ${row.label}. Print its new card; the old one no longer works.`);
+			}
+		} else if (intent === 'delete') {
+			const [row] = await db.delete(diningTables).where(eq(diningTables.id, id)).returning();
+			if (row) {
+				await audit(user, 'table.delete', 'table', id, { label: row.label });
+				flash = ok(`Table ${row.label} removed. Past orders keep its name.`);
+			}
+		}
+	} catch (err) {
+		flash = String(err).includes('UNIQUE') ? fail('There’s already a table with that name.') : fail('Couldn’t save that.');
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const tables = await db.select().from(diningTables).orderBy(asc(diningTables.sortOrder), asc(diningTables.label));
+const codes = await Promise.all(tables.map((t) => qrSvg(tableUrl(t.token))));
+const nextNumber = tables.reduce((n, t) => Math.max(n, Number(t.label) || 0), 0) + 1;
+---
+
+<Admin title="Tables & QR codes" eyebrow={`${tables.length} tables · ${tables.filter((t) => t.active).length} taking orders`} flash={flash}>
+	<a slot="actions" class="btn btn--sm btn--timber" href="/admin/tables/print" target="_blank"><Icon name="print" /> Print all cards</a>
+
+	<div class="adders">
+		<form method="post" data-enhance class="card adder">
+			<input type="hidden" name="intent" value="add" />
+			<label class="field"><span>Add a table</span><input name="label" required maxlength="20" placeholder={String(nextNumber)} /></label>
+			<label class="field adder__seats"><span>Seats</span><input type="number" name="seats" min="1" max="50" /></label>
+			<button class="btn btn--sm" type="submit"><Icon name="plus" /> Add</button>
+		</form>
+		<form method="post" data-enhance class="card adder">
+			<input type="hidden" name="intent" value="bulk" />
+			<label class="field adder__seats"><span>Add tables from</span><input type="number" name="from" min="1" max="500" value={nextNumber} required /></label>
+			<label class="field adder__seats"><span>to</span><input type="number" name="to" min="1" max="500" value={nextNumber + 9} required /></label>
+			<button class="btn btn--sm btn--ghost" type="submit">Add range</button>
+		</form>
+	</div>
+
+	<div class="tables" id="tables" data-region>
+		{
+			tables.length === 0 ? (
+				<p class="empty card"><strong>No tables yet.</strong>Add your first table above, then print its QR card.</p>
+			) : (
+				tables.map((t, i) => (
+					<article class:list={['card', 'tcard', { 'is-off': !t.active }]}>
+						<div class="tcard__qr" set:html={codes[i]} aria-label={`QR code for table ${t.label}`} role="img" />
+						<form method="post" data-enhance class="tcard__form">
+							<input type="hidden" name="intent" value="update" />
+							<input type="hidden" name="id" value={t.id} />
+							<div class="tcard__fields">
+								<label class="field"><span>Table</span><input name="label" value={t.label} required maxlength="20" /></label>
+								<label class="field"><span>Seats</span><input type="number" name="seats" value={t.seats ?? ''} min="1" max="50" /></label>
+							</div>
+							<div class="spread">
+								<label class="check small"><input type="checkbox" name="active" checked={t.active} /> Taking orders</label>
+								<button class="btn btn--sm btn--ghost" type="submit">Save</button>
+							</div>
+						</form>
+						<div class="tcard__actions">
+							<a class="btn btn--sm" href={`/admin/tables/print?ids=${t.id}`} target="_blank"><Icon name="print" /> Print</a>
+							<a class="btn btn--sm btn--ghost" href={`/admin/orders/new?table=${t.id}`}><Icon name="plus" /> Order</a>
+							<a class="icon-btn" href={`/t/${t.token}`} target="_blank" rel="noopener" aria-label={`Open table ${t.label}'s ordering page`} title="Open its ordering page"><Icon name="arrow" /></a>
+							<form method="post" data-enhance>
+								<input type="hidden" name="intent" value="regenerate" />
+								<input type="hidden" name="id" value={t.id} />
+								<button class="icon-btn" type="submit" aria-label="New QR code" title="New QR code (retires the printed one)" data-confirm={`Make a new QR code for table ${t.label}? The printed card stops working until you print the new one.`}>
+									<Icon name="refresh" />
+								</button>
+							</form>
+							<form method="post" data-enhance>
+								<input type="hidden" name="intent" value="delete" />
+								<input type="hidden" name="id" value={t.id} />
+								<button class="icon-btn" type="submit" aria-label={`Remove table ${t.label}`} title="Remove" data-confirm={`Remove table ${t.label}?`}>
+									<Icon name="trash" />
+								</button>
+							</form>
+						</div>
+					</article>
+				))
+			)
+		}
+	</div>
+</Admin>
+
+<style>
+	.adders {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 14px;
+		margin-bottom: 22px;
+	}
+
+	.adder {
+		display: flex;
+		align-items: end;
+		gap: 12px;
+		padding: 16px;
+	}
+
+	.adder__seats {
+		width: 7.5rem;
+	}
+
+	.tables {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+		gap: 16px;
+	}
+
+	.tcard {
+		display: grid;
+		gap: 14px;
+		align-content: start;
+	}
+
+	.tcard.is-off {
+		opacity: 0.6;
+	}
+
+	.tcard__qr {
+		justify-self: center;
+		width: 140px;
+		aspect-ratio: 1;
+		padding: 12px;
+		border-radius: 14px;
+		background: var(--paper-2);
+	}
+
+	.tcard__qr :global(svg) {
+		width: 100%;
+		height: 100%;
+	}
+
+	.tcard__form {
+		display: grid;
+		gap: 10px;
+	}
+
+	.tcard__fields {
+		display: grid;
+		grid-template-columns: 1fr 5.5rem;
+		gap: 10px;
+	}
+
+	.tcard__actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		padding-top: 12px;
+		border-top: 1px solid var(--line);
+	}
+</style>

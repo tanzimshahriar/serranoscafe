@@ -1,0 +1,38 @@
+---
+import { Font } from 'astro:assets';
+import '../styles/app.css';
+
+interface Props {
+	title: string;
+	description?: string;
+	bodyClass?: string;
+	/** Back office, account and order pages stay out of search results. */
+	index?: boolean;
+}
+
+const { title, description = 'Order from Serranos Cafe, Tarneit: at your table or ahead for pickup. 100% halal.', bodyClass, index = false } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en-AU">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<title>{title}</title>
+		<meta name="description" content={description} />
+		{!index && <meta name="robots" content="noindex, nofollow" />}
+		<meta name="theme-color" content="#14110e" />
+		<meta name="format-detection" content="telephone=no" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<Font cssVariable="--font-display" preload />
+		<Font cssVariable="--font-body" preload={[{ weight: '400', style: 'normal' }]} />
+		<Font cssVariable="--font-mono" />
+	</head>
+	<body class={bodyClass}>
+		<slot />
+		<div class="toasts" role="status" aria-live="polite"></div>
+		<script>
+			import '../scripts/enhance';
+		</script>
+	</body>
+</html>

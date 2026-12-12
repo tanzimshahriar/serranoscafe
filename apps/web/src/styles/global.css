@@ -1,0 +1,309 @@
+@import 'lenis/dist/lenis.css';
+
+@import '@serranos/brand/tokens.css';
+
+/* ------------------------------------------------------- page scrolling */
+
+html {
+	/* Backstop: nothing may widen the page on phones and tablets. */
+	overflow-x: clip;
+	-webkit-text-size-adjust: 100%;
+	text-size-adjust: 100%;
+	scroll-padding-top: 88px;
+}
+
+html:not(.lenis) {
+	scroll-behavior: smooth;
+}
+
+/* ------------------------------------------------------------------ grain */
+
+.grain {
+	position: fixed;
+	inset: -50%;
+	z-index: 900;
+	pointer-events: none;
+	opacity: 0.09;
+	mix-blend-mode: multiply;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .55 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* --------------------------------------------------- split text + reveals */
+
+/* Masks only clip the bottom edge, where words rise from. The sides and top get slack
+   so overhanging glyphs and tight tracking never lose their last letter. */
+.split-line {
+	display: block;
+	clip-path: inset(-0.5em -0.3em 0 -0.3em);
+	padding-bottom: 0.2em;
+	margin-bottom: -0.2em;
+}
+
+.split-word {
+	display: inline-block;
+	will-change: transform;
+}
+
+/* Initial states only apply once JS has confirmed it is running,
+   so the page is fully readable without it. */
+.js [data-reveal='fade'] {
+	opacity: 0;
+	transform: translateY(28px);
+}
+
+.js.reduced [data-reveal='fade'] {
+	opacity: 1;
+	transform: none;
+}
+
+/* ----------------------------------------------------------------- cursor */
+
+.cursor {
+	position: fixed;
+	top: 0;
+	left: 0;
+	z-index: 950;
+	pointer-events: none;
+	display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+	.js:not(.reduced) .cursor {
+		display: block;
+	}
+}
+
+.cursor__dot {
+	position: absolute;
+	width: 10px;
+	height: 10px;
+	margin: -5px 0 0 -5px;
+	border-radius: 50%;
+	background: var(--paper);
+	mix-blend-mode: difference;
+	transition:
+		width 0.45s var(--ease-out),
+		height 0.45s var(--ease-out),
+		margin 0.45s var(--ease-out),
+		opacity 0.3s;
+}
+
+.cursor__label {
+	position: absolute;
+	display: grid;
+	place-items: center;
+	width: 84px;
+	height: 84px;
+	margin: -42px 0 0 -42px;
+	border-radius: 50%;
+	background: var(--timber);
+	color: var(--ink);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	transform: scale(0);
+	transition: transform 0.5s var(--ease-out);
+}
+
+.cursor.is-label .cursor__label {
+	transform: scale(1);
+}
+
+.cursor.is-label .cursor__dot {
+	opacity: 0;
+}
+
+.cursor.is-hover .cursor__dot {
+	width: 44px;
+	height: 44px;
+	margin: -22px 0 0 -22px;
+}
+
+.cursor {
+	transition: opacity 0.25s;
+}
+
+.cursor.is-hidden,
+.cursor.is-off {
+	opacity: 0;
+}
+
+/* ------------------------------------------------------ page transitions */
+
+/* Cross-document view transitions: zero JavaScript. The next page slices in along
+   the logo's slash while the old one sinks back. Browsers without support just navigate. */
+@view-transition {
+	navigation: auto;
+}
+
+.nav {
+	view-transition-name: nav;
+}
+
+.actionbar {
+	view-transition-name: actionbar;
+}
+
+::view-transition-old(root) {
+	animation: vt-out 0.9s var(--ease-io) both;
+}
+
+::view-transition-new(root) {
+	animation: vt-in 0.9s var(--ease-io) both;
+}
+
+@keyframes vt-out {
+	to {
+		transform: scale(0.94) translateY(-2%);
+		filter: brightness(0.55);
+	}
+}
+
+@keyframes vt-in {
+	from {
+		clip-path: polygon(100% 0, 130% 0, 130% 100%, 130% 100%);
+	}
+	to {
+		clip-path: polygon(-30% 0, 130% 0, 130% 100%, -30% 100%);
+	}
+}
+
+/* ------------------------------------------------------------ star rows */
+
+.stars {
+	--fill: 100%;
+	position: relative;
+	display: inline-flex;
+	width: max-content;
+	color: var(--timber);
+	line-height: 0;
+}
+
+.stars svg {
+	width: 1em;
+	height: 1em;
+	flex: none;
+}
+
+.stars__base,
+.stars__fill {
+	display: inline-flex;
+	gap: 0.12em;
+}
+
+.stars__base {
+	opacity: 0.22;
+}
+
+.stars__fill {
+	position: absolute;
+	inset: 0;
+	clip-path: inset(0 calc(100% - var(--fill)) 0 0);
+}
+
+/* ------------------------------------------- "where next" page endings */
+
+.next {
+	padding-block: clamp(96px, 14vw, 200px);
+	text-align: center;
+}
+
+.next__eyebrow {
+	color: var(--muted);
+	margin-bottom: 28px;
+}
+
+.next__link {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.2em;
+	font-family: var(--font-display);
+	font-size: var(--step-5);
+	line-height: 0.95;
+	letter-spacing: -0.03em;
+	transition: color 0.5s var(--ease-out);
+}
+
+.next__link .btn__icon {
+	width: 0.45em;
+	height: 0.45em;
+	stroke-width: 1.2;
+	transition: transform 0.6s var(--ease-out);
+}
+
+.next__link:hover,
+.next__link:focus-visible {
+	color: var(--timber-text);
+}
+
+.next__link:hover .btn__icon {
+	transform: translate(0.08em, -0.08em);
+}
+
+/* -------------------------------------------------------------------- 3D */
+
+/* The WebGL bean layer (scripts/beans.ts). Absolutely placed, so it can never shift layout.
+   It sits at the very back of the hero: behind the wordmark, and under the photo plate. */
+.beans {
+	position: absolute;
+	inset: 0;
+	z-index: 0;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity 1.4s var(--ease-out);
+}
+
+.beans.is-on {
+	opacity: 1;
+}
+
+/* Pointer tilt (scripts/motion.ts eases --rx / --ry). Transform-only, so it stays on the compositor. */
+[data-tilt] {
+	--rx: 0;
+	--ry: 0;
+	transform: perspective(900px) rotateX(calc(var(--rx) * 1deg)) rotateY(calc(var(--ry) * 1deg));
+	transform-style: preserve-3d;
+}
+
+/* A highlight that sits where the pointer is, like light catching a glazed plate. */
+[data-tilt]::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	z-index: 2;
+	pointer-events: none;
+	background: radial-gradient(
+		circle at var(--gx, 50%) var(--gy, 50%),
+		rgb(255 238 214 / 0.34),
+		rgb(255 238 214 / 0.08) 30%,
+		transparent 62%
+	);
+	mix-blend-mode: soft-light;
+	opacity: 0;
+	transition: opacity 0.6s var(--ease-out);
+}
+
+[data-tilt].is-tilting::after {
+	opacity: 1;
+}
+
+/* ---------------------------------------------------------------- motion */
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+
+	::view-transition-old(root),
+	::view-transition-new(root) {
+		animation: none;
+	}
+}

@@ -1,0 +1,53 @@
+---
+/** Audit log: every change to orders, menu, prices, tables, team, newsletter and settings. */
+import { desc, lt } from 'drizzle-orm';
+import Admin from '../../layouts/Admin.astro';
+import { auditLog } from '@serranos/db/schema';
+import { getDb } from '../../lib/db';
+import { when } from '../../lib/time';
+
+const before = Number(Astro.url.searchParams.get('before')) || 0;
+const rows = await getDb()
+	.select()
+	.from(auditLog)
+	.where(before ? lt(auditLog.createdAt, new Date(before)) : undefined)
+	.orderBy(desc(auditLog.createdAt))
+	.limit(100);
+const detail = (d: unknown) => {
+	if (!d || typeof d !== 'object') return '';
+	return Object.entries(d as Record<string, unknown>)
+		.map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+		.join(' · ')
+		.slice(0, 400);
+};
+---
+
+<Admin title="Activity" eyebrow="Who changed what" refresh>
+	<div id="activity" data-region class="stack">
+		<div class="table-wrap">
+			<table class="data">
+				<thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead>
+				<tbody>
+					{
+						rows.map((r) => (
+							<tr>
+								<td class="small num">{when(r.createdAt)}</td>
+								<td class="small">{r.actorEmail ?? 'system'}</td>
+								<td><span class="pill pill--line">{r.action}</span></td>
+								<td class="small muted detail">{detail(r.detail)}</td>
+							</tr>
+						))
+					}
+				</tbody>
+			</table>
+		</div>
+		{rows.length === 100 && <a class="btn btn--sm btn--ghost" href={`?before=${rows.at(-1)!.createdAt.getTime()}`}>Older</a>}
+	</div>
+</Admin>
+
+<style>
+	.detail {
+		max-width: 60ch;
+		overflow-wrap: anywhere;
+	}
+</style>

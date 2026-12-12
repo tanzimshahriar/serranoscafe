@@ -1,0 +1,224 @@
+---
+/** One order on the kitchen board: a paper docket. */
+import Icon from '@serranos/brand/Icon.astro';
+import { formatMoney } from '@serranos/db/money';
+import type { Order, OrderItem } from '@serranos/db/schema';
+import { ADVANCE_LABEL } from '../lib/orders';
+import { clock } from '../lib/time';
+
+interface Props {
+	order: Order;
+	items: OrderItem[];
+}
+const { order, items } = Astro.props;
+const unpaid = order.paymentStatus !== 'paid';
+---
+
+<article class="ticket" data-status={order.status} aria-labelledby={`t-${order.id}`}>
+	<header class="ticket__head">
+		<a href={`/admin/orders/${order.id}`} class="ticket__no" id={`t-${order.id}`}>#{order.number}</a>
+		<span class:list={['pill', order.type === 'dine_in' ? 'pill--timber' : 'pill--ink']}>
+			{order.type === 'dine_in' ? `Table ${order.tableLabel}` : 'Pickup'}
+		</span>
+		<span class="ticket__time">
+			<span class="label">{clock(order.createdAt)}</span>
+			<span class="ticket__since num" data-since={order.createdAt.getTime()} data-late-after="15"></span>
+		</span>
+	</header>
+
+	<p class="ticket__who">
+		<strong>{order.customerName}</strong>
+		{order.customerPhone && <a class="muted small" href={`tel:${order.customerPhone.replace(/[^\d+]/g, '')}`}>{order.customerPhone}</a>}
+		{order.source === 'staff' && <span class="pill pill--line">Staff</span>}
+	</p>
+
+	<ul class="ticket__items">
+		{
+			items.map((item) => (
+				<li>
+					<span class="num ticket__qty">{item.quantity}</span>
+					<span>
+						{item.name}
+						{item.note && <em class="ticket__note">{item.note}</em>}
+					</span>
+				</li>
+			))
+		}
+	</ul>
+
+	{order.notes && <p class="ticket__notes">“{order.notes}”</p>}
+
+	<footer class="ticket__foot">
+		<div class="spread">
+			<span class:list={['pill', unpaid ? 'pill--danger' : 'pill--ok']}>{unpaid ? 'Unpaid' : order.paymentMethod === 'stripe' ? 'Paid online' : `Paid ${order.paymentMethod}`}</span>
+			<span class="num">{formatMoney(order.totalCents)}</span>
+		</div>
+		<div class="ticket__actions">
+			{
+				ADVANCE_LABEL[order.status] && (
+					<form method="post" data-enhance>
+						<input type="hidden" name="intent" value="advance" />
+						<input type="hidden" name="id" value={order.id} />
+						<input type="hidden" name="from" value={order.status} />
+						<button
+							class="btn btn--sm btn--block"
+							type="submit"
+							data-confirm={order.status === 'ready' && unpaid ? `#${order.number} hasn’t been paid. Complete it anyway?` : undefined}
+						>
+							{ADVANCE_LABEL[order.status]} <Icon name="arrow" />
+						</button>
+					</form>
+				)
+			}
+			{
+				unpaid && (
+					<form method="post" data-enhance class="ticket__pay">
+						<input type="hidden" name="intent" value="paid" />
+						<input type="hidden" name="id" value={order.id} />
+						<button class="btn btn--sm btn--ghost" type="submit" name="method" value="card" title="Paid by card at the counter">
+							<Icon name="card" /> Card
+						</button>
+						<button class="btn btn--sm btn--ghost" type="submit" name="method" value="cash" title="Paid in cash">
+							<Icon name="cash" /> Cash
+						</button>
+					</form>
+				)
+			}
+		</div>
+	</footer>
+</article>
+
+<style>
+	.ticket {
+		position: relative;
+		display: grid;
+		gap: 12px;
+		padding: 16px 16px 14px;
+		border-radius: 16px;
+		background: var(--paper);
+		box-shadow: inset 0 0 0 1px var(--line), 0 14px 30px -24px rgb(20 17 14 / 0.6);
+		animation: ticket-in 0.5s var(--ease-out) both;
+	}
+
+	/* Torn-docket edge along the top. */
+	.ticket::before {
+		content: '';
+		position: absolute;
+		inset: 0 0 auto;
+		height: 5px;
+		border-radius: 16px 16px 0 0;
+		background: var(--timber-2);
+	}
+
+	.ticket[data-status='preparing']::before {
+		background: var(--marble);
+	}
+
+	.ticket[data-status='ready']::before {
+		background: var(--ok);
+	}
+
+	@keyframes ticket-in {
+		from {
+			opacity: 0;
+			transform: translateY(8px);
+		}
+	}
+
+	.ticket__head {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+
+	.ticket__no {
+		font-family: var(--font-display);
+		font-size: 1.9rem;
+		line-height: 1;
+		letter-spacing: -0.03em;
+	}
+
+	.ticket__no:hover {
+		color: var(--timber-text);
+	}
+
+	.ticket__time {
+		margin-left: auto;
+		display: grid;
+		justify-items: end;
+		gap: 2px;
+	}
+
+	.ticket__since {
+		font-size: 0.86rem;
+	}
+
+	.ticket__since[data-late='true'] {
+		color: var(--danger);
+		font-weight: 600;
+	}
+
+	.ticket__who {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 4px 10px;
+	}
+
+	.ticket__who strong {
+		font-weight: 600;
+	}
+
+	.ticket__items {
+		display: grid;
+		gap: 6px;
+		padding: 10px 0;
+		border-block: 1px dashed var(--line);
+		font-size: 1.02rem;
+	}
+
+	.ticket__items li {
+		display: grid;
+		grid-template-columns: 1.8rem 1fr;
+		gap: 8px;
+	}
+
+	.ticket__qty {
+		font-weight: 600;
+		color: var(--timber-text);
+	}
+
+	.ticket__note {
+		display: block;
+		font-style: normal;
+		font-size: 0.86rem;
+		color: var(--beet);
+	}
+
+	.ticket__notes {
+		padding: 8px 12px;
+		border-radius: 10px;
+		background: var(--warn-bg);
+		font-size: 0.9rem;
+	}
+
+	.ticket__foot {
+		display: grid;
+		gap: 10px;
+	}
+
+	.ticket__actions {
+		display: grid;
+		gap: 8px;
+	}
+
+	.ticket__pay {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 8px;
+	}
+
+	.ticket__pay .btn {
+		justify-content: center;
+	}
+</style>

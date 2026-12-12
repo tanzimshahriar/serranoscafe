@@ -1,0 +1,323 @@
+---
+/** Create or edit one menu item, including its photo. Saving rebuilds the website. */
+import { asc, eq } from 'drizzle-orm';
+import Admin from '../../../../layouts/Admin.astro';
+import DishPhoto from '../../../../components/DishPhoto.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { categories, menuItems, TAGS, type MenuItem, type Tag } from '@serranos/db/schema';
+import { formatCents, parseDollars } from '@serranos/db/money';
+import { photos } from '@serranos/brand/photos';
+import { getDb } from '../../../../lib/db';
+import { isAdmin } from '../../../../lib/auth';
+import { afterPost, bool, fail, int, ok, readFlash, str, type Flash } from '../../../../lib/http';
+import { audit } from '../../../../lib/audit';
+import { rebuildWebsite } from '../../../../lib/deploy';
+import { getStorage, MAX_IMAGE_BYTES, sniffImage } from '../../../../lib/storage';
+
+const user = Astro.locals.user!;
+if (!isAdmin(user)) return new Response('Only an admin can edit the menu.', { status: 403 });
+
+const db = getDb();
+const isNew = Astro.params.id === 'new';
+let [item] = isNew ? [undefined] : await db.select().from(menuItems).where(eq(menuItems.id, Astro.params.id ?? ''));
+if (!isNew && !item) return new Response('Item not found', { status: 404 });
+
+let flash: Flash | null = readFlash(Astro.url);
+/** What the form shows: the saved item, or what was just submitted if it failed validation. */
+let values: Partial<MenuItem> & { price?: string } = item
+	? { ...item, price: formatCents(item.priceCents) }
+	: { categoryId: Astro.url.searchParams.get('section') ?? undefined, tags: [], published: true, available: true, sortOrder: 0 };
+
+const FOCUS = [
+	['', 'Centre'],
+	['50% 25%', 'Top'],
+	['50% 75%', 'Bottom'],
+	['25% 50%', 'Left'],
+	['75% 50%', 'Right'],
+] as const;
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+
+	if (intent === 'delete' && item) {
+		await db.delete(menuItems).where(eq(menuItems.id, item.id));
+		if (item.imageKey) await getStorage()?.delete(item.imageKey).catch(() => {});
+		await audit(user, 'menu.delete', 'menu_item', item.id, { name: item.name, priceCents: item.priceCents });
+		await rebuildWebsite(user, `Deleted ${item.name}`);
+		const res = afterPost(Astro, ok(`${item.name} deleted.`), '/admin/menu');
+		if (res) return res;
+	}
+
+	const tags = TAGS.filter((t) => fd.getAll('tags').includes(t)) as Tag[];
+	const priceInput = str(fd, 'price', 12);
+	const priceCents = parseDollars(priceInput);
+	const focus = str(fd, 'imageFocus', 20);
+	const input = {
+		name: str(fd, 'name', 80),
+		categoryId: str(fd, 'categoryId', 40),
+		description: str(fd, 'description', 400) || null,
+		pricePrefix: str(fd, 'pricePrefix', 12) || null,
+		badge: str(fd, 'badge', 24) || null,
+		tags,
+		sortOrder: int(fd, 'sortOrder', 0, 100_000, 0),
+		published: bool(fd, 'published'),
+		available: bool(fd, 'available'),
+		imageFocus: FOCUS.some(([v]) => v === focus) ? focus || null : null,
+	};
+	values = { ...values, ...input, price: priceInput };
+
+	const file = fd.get('image');
+	const upload = file instanceof File && file.size > 0 ? file : null;
+	const [cat] = input.categoryId ? await db.select({ id: categories.id }).from(categories).where(eq(categories.id, input.categoryId)) : [];
+
+	if (!input.name) flash = fail('Give the item a name.');
+	else if (!cat) flash = fail('Choose a section.');
+	else if (priceCents === null || priceCents <= 0) flash = fail('Enter a price like 29 or 4.50.');
+	else if (upload && upload.size > MAX_IMAGE_BYTES) flash = fail('That photo is over 4 MB. Try a smaller one.');
+	else {
+		let image: { imageUrl: string | null; imageKey: string | null } | undefined;
+		if (upload) {
+			const storage = getStorage();
+			const buf = await upload.arrayBuffer();
+			const kind = sniffImage(buf);
+			if (!storage) flash = fail('Image storage isn’t set up (BLOB_READ_WRITE_TOKEN).');
+			else if (!kind) flash = fail('That file isn’t a JPEG, PNG, WebP or AVIF photo.');
+			else {
+				const slug = input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'item';
+				const stored = await storage.put(`menu/${slug}.${kind.ext}`, buf, kind.type);
+				image = { imageUrl: stored.url, imageKey: stored.key };
+			}
+		} else if (bool(fd, 'removeImage')) {
+			image = { imageUrl: null, imageKey: null };
+		}
+
+		if (!flash) {
+			const data = { ...input, priceCents: priceCents!, ...(image ?? {}) };
+			if (item) {
+				[item] = await db.update(menuItems).set(data).where(eq(menuItems.id, item.id)).returning();
+			} else {
+				[item] = await db.insert(menuItems).values(data).returning();
+			}
+			const oldKey = values.imageKey;
+			if (image && oldKey && oldKey !== image.imageKey) await getStorage()?.delete(oldKey).catch(() => {});
+			await audit(user, isNew ? 'menu.create' : 'menu.update', 'menu_item', item.id, { name: item.name, priceCents: item.priceCents, image: Boolean(image) });
+			const deploy = await rebuildWebsite(user, `${isNew ? 'Added' : 'Updated'} ${item.name}`);
+			const res = afterPost(Astro, ok(`${item.name} saved.${deploy.ok ? ' Website rebuilding.' : ''}`), isNew ? '/admin/menu' : undefined);
+			if (res) return res;
+			values = { ...item, price: formatCents(item.priceCents) };
+			flash = ok(`${item.name} saved.${deploy.ok ? ' Website rebuilding.' : ''}`);
+		}
+	}
+	// A failed save re-renders the form with what was typed (no redirect), so nothing is lost.
+	if (flash?.kind === 'error') Astro.response.status = 400;
+}
+
+const sections = await db.select().from(categories).orderBy(asc(categories.sortOrder));
+const storageReady = Boolean(getStorage());
+const preview = { imageUrl: values.imageUrl ?? null, photoKey: values.photoKey ?? null, imageFocus: values.imageFocus ?? null };
+const hasPhoto = Boolean(preview.imageUrl || (preview.photoKey && preview.photoKey in photos));
+---
+
+<Admin title={isNew ? 'New item' : (item?.name ?? 'Item')} eyebrow="Menu" flash={flash}>
+	<a slot="actions" class="btn btn--sm btn--ghost" href="/admin/menu"><Icon name="arrow-left" /> All items</a>
+
+	<form method="post" enctype="multipart/form-data" class="editor" id="editor" data-region data-enhance data-item-form>
+		<div class="card stack">
+			<label class="field">
+				<span>Name</span>
+				<input name="name" value={values.name} required maxlength="80" autofocus={isNew} />
+			</label>
+			<div class="row">
+				<label class="field">
+					<span>Section</span>
+					<select name="categoryId" required>
+						<option value="">Choose…</option>
+						{sections.map((s) => <option value={s.id} selected={s.id === values.categoryId}>{s.title}</option>)}
+					</select>
+				</label>
+				<label class="field">
+					<span>Price (AUD)</span>
+					<span class="price-wrap">
+						<input class="input input--price" name="price" value={values.price} required inputmode="decimal" placeholder="29" />
+					</span>
+				</label>
+				<label class="field">
+					<span>Before price</span>
+					<input name="pricePrefix" value={values.pricePrefix ?? ''} maxlength="12" placeholder="e.g. from" />
+				</label>
+			</div>
+			<label class="field">
+				<span>Description</span>
+				<textarea name="description" maxlength="400" rows="3">{values.description ?? ''}</textarea>
+				<small>One or two lines. Shown on the website and in the app.</small>
+			</label>
+			<div class="row">
+				<label class="field">
+					<span>Badge</span>
+					<input name="badge" value={values.badge ?? ''} maxlength="24" placeholder="e.g. Most loved" />
+				</label>
+				<fieldset class="field">
+					<legend>Dietary</legend>
+					<div class="cluster" style="--gap:16px;min-height:48px">
+						<label class="check"><input type="checkbox" name="tags" value="V" checked={values.tags?.includes('V')} /> Vegetarian</label>
+						<label class="check"><input type="checkbox" name="tags" value="GFO" checked={values.tags?.includes('GFO')} /> Gluten-free option</label>
+					</div>
+				</fieldset>
+				<label class="field">
+					<span>Order in section</span>
+					<input type="number" name="sortOrder" value={values.sortOrder ?? 0} min="0" max="100000" step="10" />
+					<small>Lower comes first.</small>
+				</label>
+			</div>
+			<div class="cluster" style="--gap:24px">
+				<label class="check"><input type="checkbox" name="published" checked={values.published} /> Show on the menu</label>
+				<label class="check"><input type="checkbox" name="available" checked={values.available} /> In stock</label>
+			</div>
+		</div>
+
+		<aside class="card stack">
+			<h2>Photo</h2>
+			<div class="photo" data-photo>
+				{hasPhoto ? <DishPhoto item={preview} size={560} class="photo__img" loading="eager" /> : <span class="photo__empty"><Icon name="image" /> No photo yet</span>}
+				<img class="photo__img" data-photo-preview alt="" hidden />
+			</div>
+			{
+				storageReady ? (
+					<label class="field">
+						<span>Upload</span>
+						<input type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" data-image-input />
+						<small>JPEG, PNG or WebP. Big photos are resized in your browser before upload.</small>
+					</label>
+				) : (
+					<p class="notice small">Uploads need Vercel Blob: set BLOB_READ_WRITE_TOKEN.</p>
+				)
+			}
+			<label class="field">
+				<span>Crop focus</span>
+				<select name="imageFocus">
+					{FOCUS.map(([v, label]) => <option value={v} selected={(values.imageFocus ?? '') === v}>{label}</option>)}
+				</select>
+			</label>
+			{values.imageUrl && <label class="check small"><input type="checkbox" name="removeImage" /> Remove the uploaded photo</label>}
+		</aside>
+
+		<div class="editor__bar">
+			{
+				item && (
+					<button class="btn btn--sm btn--danger" type="submit" name="intent" value="delete" formnovalidate data-confirm={`Delete ${item.name}? Past orders keep their record.`}>
+						<Icon name="trash" /> Delete
+					</button>
+				)
+			}
+			<button class="btn" type="submit" name="intent" value="save">{isNew ? 'Add to the menu' : 'Save changes'} <Icon name="check" /></button>
+		</div>
+	</form>
+</Admin>
+
+<script>
+	/**
+	 * Shrinks photos in the browser before upload: longest side 1600px, WebP. A 6 MB phone photo
+	 * becomes ~250 KB, uploads fast on café Wi-Fi, and stays under the server's body limit.
+	 */
+	const MAX = 1600;
+	document.addEventListener('change', async (e) => {
+		const input = e.target as HTMLInputElement;
+		if (!input.matches('[data-image-input]') || !input.files?.[0]) return;
+		const file = input.files[0];
+		const preview = document.querySelector<HTMLImageElement>('[data-photo-preview]');
+		try {
+			const bitmap = await createImageBitmap(file);
+			const scale = Math.min(1, MAX / Math.max(bitmap.width, bitmap.height));
+			const canvas = document.createElement('canvas');
+			canvas.width = Math.round(bitmap.width * scale);
+			canvas.height = Math.round(bitmap.height * scale);
+			canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+			const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/webp', 0.85));
+			if (blob && blob.type === 'image/webp' && blob.size < file.size) {
+				const dt = new DataTransfer();
+				dt.items.add(new File([blob], file.name.replace(/\.\w+$/, '') + '.webp', { type: 'image/webp' }));
+				input.files = dt.files;
+			}
+		} catch {
+			// Unsupported format in this browser: upload as-is, the server checks it.
+		}
+		if (preview && input.files?.[0]) {
+			preview.src = URL.createObjectURL(input.files[0]);
+			preview.hidden = false;
+			for (const el of document.querySelectorAll<HTMLElement>('[data-photo] > :not([data-photo-preview])')) el.hidden = true;
+		}
+	});
+</script>
+
+<style>
+	.editor {
+		display: grid;
+		grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr);
+		gap: 20px;
+		align-items: start;
+	}
+
+	.row {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+		gap: 16px;
+	}
+
+	.row .input--price {
+		width: 100%;
+		min-height: 48px;
+	}
+
+	.row .price-wrap {
+		display: block;
+	}
+
+	.photo {
+		aspect-ratio: 4 / 3;
+		border-radius: 18px;
+		overflow: hidden;
+		background: var(--paper-2);
+		display: grid;
+		place-items: center;
+		clip-path: polygon(10% 0, 100% 0, 90% 100%, 0 100%);
+	}
+
+	.photo :global(.photo__img) {
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+	}
+
+	.photo__empty {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		color: var(--muted);
+	}
+
+	.editor__bar {
+		grid-column: 1 / -1;
+		position: sticky;
+		bottom: 16px;
+		display: flex;
+		justify-content: flex-end;
+		gap: 10px;
+		padding: 10px;
+		border-radius: 999px;
+		background: color-mix(in oklab, var(--paper) 92%, transparent);
+		-webkit-backdrop-filter: blur(10px);
+		backdrop-filter: blur(10px);
+		box-shadow: inset 0 0 0 1px var(--line), var(--shadow);
+	}
+
+	.editor__bar .btn--danger {
+		margin-right: auto;
+	}
+
+	@media (max-width: 900px) {
+		.editor {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

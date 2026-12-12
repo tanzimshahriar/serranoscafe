@@ -1,0 +1,40 @@
+---
+/**
+ * Double opt-in. Link scanners in mail systems open links automatically, so the GET only shows
+ * a button; the address is confirmed by the POST that button sends.
+ */
+import Shop from '../../layouts/Shop.astro';
+import AuthCard from '../../components/AuthCard.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { PUBLIC_SITE_URL } from 'astro:env/server';
+import { confirmSubscription } from '../../lib/newsletter';
+
+Astro.response.headers.set('cache-control', 'no-store');
+Astro.response.headers.set('referrer-policy', 'no-referrer');
+const token = Astro.url.searchParams.get('t') ?? '';
+let state: 'ask' | 'done' | 'bad' = token && token.length <= 64 ? 'ask' : 'bad';
+
+if (Astro.request.method === 'POST' && state === 'ask') {
+	state = (await confirmSubscription(token)) ? 'done' : 'bad';
+}
+---
+
+<Shop title="Newsletter · Serranos">
+	{
+		state === 'done' ? (
+			<AuthCard eyebrow="Newsletter" title="You’re in." lede="Thanks! Expect new dishes, specials and the odd bit of news. Never more than a couple a month.">
+				<a class="btn btn--block" href={PUBLIC_SITE_URL}>Back to Serranos <Icon name="arrow" /></a>
+			</AuthCard>
+		) : state === 'ask' ? (
+			<AuthCard eyebrow="Newsletter" title="One more tap." lede="Confirm and you’re on the list for new dishes and specials.">
+				<form method="post">
+					<button class="btn btn--block" type="submit">Yes, sign me up <Icon name="check" /></button>
+				</form>
+			</AuthCard>
+		) : (
+			<AuthCard eyebrow="Newsletter" title="That link’s not working." lede="It may be old or cut short. Sign up again from our website and we’ll send a fresh one.">
+				<a class="btn btn--block" href={PUBLIC_SITE_URL}>Go to the website <Icon name="arrow" /></a>
+			</AuthCard>
+		)
+	}
+</Shop>

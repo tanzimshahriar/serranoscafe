@@ -1,0 +1,26 @@
+{
+  "name": "@serranos/brand",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Serranos design tokens, fonts and logo, shared by the website and the ordering app.",
+  "exports": {
+    "./tokens.css": "./tokens.css",
+    "./fonts": {
+      "types": "./fonts.d.mts",
+      "default": "./fonts.mjs"
+    },
+    "./Logo.astro": "./Logo.astro",
+    "./Icon.astro": "./Icon.astro",
+    "./photos": "./photos.ts",
+    "./photos/*": "./photos/*"
+  },
+  "dependencies": {
+    "@fontsource/dm-mono": "^5.3.0",
+    "@fontsource/familjen-grotesk": "^5.3.0",
+    "@fontsource/young-serif": "^5.3.0"
+  },
+  "peerDependencies": {
+    "astro": "^7.0.0"
+  }
+}

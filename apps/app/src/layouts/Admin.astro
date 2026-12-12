@@ -1,0 +1,390 @@
+---
+import Base from './Base.astro';
+import Logo from '@serranos/brand/Logo.astro';
+import Icon, { type IconName } from '@serranos/brand/Icon.astro';
+import Flash from '../components/Flash.astro';
+import { isAdmin } from '../lib/auth';
+import type { Flash as FlashT } from '../lib/http';
+
+interface Props {
+	title: string;
+	/** Small mono line above the title. */
+	eyebrow?: string;
+	flash?: FlashT | null;
+	/** Show the Refresh button and "Updated" stamp. */
+	refresh?: boolean;
+	wide?: boolean;
+}
+
+const { title, eyebrow, flash = null, refresh = false, wide = false } = Astro.props;
+const user = Astro.locals.user!;
+const admin = isAdmin(user);
+const path = Astro.url.pathname;
+
+const groups: { label: string; links: { href: string; label: string; icon: IconName; adminOnly?: boolean; exact?: boolean }[] }[] = [
+	{
+		label: 'Service',
+		links: [
+			{ href: '/admin', label: 'Orders', icon: 'board', exact: true },
+			{ href: '/admin/orders/new', label: 'New order', icon: 'plus' },
+			{ href: '/admin/orders', label: 'History', icon: 'clock', exact: true },
+		],
+	},
+	{
+		label: 'Menu',
+		links: [
+			{ href: '/admin/menu', label: 'Items & prices', icon: 'menu' },
+			{ href: '/admin/tables', label: 'Tables & QR', icon: 'qr', adminOnly: true },
+			{ href: '/admin/website', label: 'Website', icon: 'globe', adminOnly: true },
+		],
+	},
+	{
+		label: 'People',
+		links: [
+			{ href: '/admin/newsletter', label: 'Newsletter', icon: 'mail', adminOnly: true },
+			{ href: '/admin/team', label: 'Team', icon: 'users', adminOnly: true },
+		],
+	},
+	{
+		label: 'System',
+		links: [
+			{ href: '/admin/settings', label: 'Settings', icon: 'settings', adminOnly: true },
+			{ href: '/admin/activity', label: 'Activity', icon: 'edit', adminOnly: true },
+		],
+	},
+];
+
+const isCurrent = (href: string, exact?: boolean) => (exact ? path === href : path === href || path.startsWith(`${href}/`));
+---
+
+<Base title={`${title} · Serranos back office`} bodyClass="admin">
+	<div class="shell">
+		<aside class="side theme-ink" aria-label="Back office">
+			<div class="side__head">
+				<a href="/admin" class="side__logo"><Logo /></a>
+				<p class="label side__sub">Back office</p>
+			</div>
+			<nav class="side__nav">
+				{
+					groups.map((group) => {
+						const links = group.links.filter((l) => admin || !l.adminOnly);
+						return (
+							links.length > 0 && (
+								<div class="side__group">
+									<p class="label side__label">{group.label}</p>
+									{links.map((link) => (
+										<a href={link.href} class="side__link" aria-current={isCurrent(link.href, link.exact) ? 'page' : undefined}>
+											<Icon name={link.icon} />
+											<span>{link.label}</span>
+										</a>
+									))}
+								</div>
+							)
+						);
+					})
+				}
+			</nav>
+			<div class="side__user">
+				<a href="/account" class="side__me">
+					<span class="side__avatar" aria-hidden="true">{user.name.slice(0, 1).toUpperCase()}</span>
+					<span>
+						<strong>{user.name}</strong>
+						<span class="label">{user.role}</span>
+					</span>
+				</a>
+				<form method="post" action="/logout">
+					<button class="icon-btn" type="submit" aria-label="Sign out"><Icon name="logout" /></button>
+				</form>
+			</div>
+		</aside>
+
+		<div class="main">
+			<header class="top">
+				<div>
+					{eyebrow && <p class="label top__eyebrow">{eyebrow}</p>}
+					<h1 class="top__title">{title}</h1>
+				</div>
+				<div class="top__actions">
+					<slot name="actions" />
+					{
+						refresh && (
+							<>
+								<span class="label top__updated" data-updated>
+									Updated {new Date().toLocaleTimeString('en-AU', { timeZone: 'Australia/Melbourne', hour: 'numeric', minute: '2-digit', second: '2-digit' })}
+								</span>
+								<button type="button" class="btn btn--sm" data-refresh title="Refresh (R)">
+									<Icon name="refresh" /> Refresh
+								</button>
+							</>
+						)
+					}
+				</div>
+			</header>
+			<div class:list={['content', { 'content--wide': wide }]}>
+				<slot />
+			</div>
+		</div>
+	</div>
+	<div id="flash" data-region><Flash flash={flash} /></div>
+</Base>
+
+<style>
+	:global(body.admin) {
+		background: var(--paper-2);
+	}
+
+	.shell {
+		display: grid;
+		grid-template-columns: 248px minmax(0, 1fr);
+		min-height: 100svh;
+	}
+
+	/* ------------------------------------------------------------ side */
+
+	.side {
+		position: sticky;
+		top: 0;
+		height: 100svh;
+		display: flex;
+		flex-direction: column;
+		gap: 24px;
+		padding: 22px 16px 16px;
+		overflow-y: auto;
+	}
+
+	.side__head {
+		padding: 0 8px;
+	}
+
+	.side__sub {
+		margin-top: 6px;
+		color: color-mix(in oklab, var(--paper) 50%, transparent);
+	}
+
+	.side__nav {
+		display: grid;
+		gap: 18px;
+	}
+
+	.side__group {
+		display: grid;
+		gap: 2px;
+	}
+
+	.side__label {
+		padding: 0 10px 6px;
+		color: color-mix(in oklab, var(--paper) 42%, transparent);
+	}
+
+	.side__link {
+		position: relative;
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		padding: 10px 10px;
+		border-radius: 12px;
+		font-size: 0.94rem;
+		color: color-mix(in oklab, var(--paper) 78%, transparent);
+		isolation: isolate;
+		overflow: hidden;
+		transition: color 0.3s;
+	}
+
+	.side__link::before {
+		content: '';
+		position: absolute;
+		inset: 0 -20%;
+		z-index: -1;
+		background: var(--ink-3);
+		transform: translateX(-105%) skewX(calc(var(--slash) * -1));
+		transition: transform 0.55s var(--ease-out);
+	}
+
+	.side__link:hover {
+		color: var(--paper);
+	}
+
+	.side__link:hover::before {
+		transform: translateX(0) skewX(calc(var(--slash) * -1));
+	}
+
+	.side__link[aria-current='page'] {
+		color: var(--ink);
+	}
+
+	.side__link[aria-current='page']::before {
+		background: var(--timber-2);
+		transform: translateX(0) skewX(calc(var(--slash) * -1));
+	}
+
+	.side__link :global(.btn__icon) {
+		width: 18px;
+		height: 18px;
+	}
+
+	.side__user {
+		margin-top: auto;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 12px 8px 0;
+		border-top: 1px solid var(--line);
+	}
+
+	.side__me {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-width: 0;
+	}
+
+	.side__me strong {
+		display: block;
+		font-weight: 600;
+		font-size: 0.9rem;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.side__avatar {
+		display: grid;
+		place-items: center;
+		flex: none;
+		width: 34px;
+		height: 34px;
+		border-radius: 50%;
+		background: var(--timber-2);
+		color: var(--ink);
+		font-family: var(--font-display);
+	}
+
+	.side__user .icon-btn {
+		color: var(--paper);
+	}
+
+	.side__user .icon-btn:hover {
+		background: var(--paper);
+		color: var(--ink);
+	}
+
+	/* ------------------------------------------------------------ main */
+
+	.main {
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+	}
+
+	.top {
+		position: sticky;
+		top: 0;
+		z-index: 40;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: end;
+		justify-content: space-between;
+		gap: 12px 20px;
+		padding: 22px clamp(16px, 3vw, 40px) 18px;
+		background: color-mix(in oklab, var(--paper-2) 88%, transparent);
+		-webkit-backdrop-filter: blur(12px);
+		backdrop-filter: blur(12px);
+		border-bottom: 1px solid var(--line);
+	}
+
+	.top__eyebrow {
+		margin-bottom: 6px;
+		color: var(--timber-text);
+	}
+
+	.top__title {
+		font-size: clamp(1.9rem, 1.4rem + 1.6vw, 2.8rem);
+		line-height: 0.95;
+		letter-spacing: -0.035em;
+	}
+
+	.top__actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px;
+	}
+
+	.top__updated {
+		white-space: nowrap;
+	}
+
+	.content {
+		width: 100%;
+		max-width: 1240px;
+		padding: clamp(18px, 3vw, 36px) clamp(16px, 3vw, 40px) 80px;
+	}
+
+	.content--wide {
+		max-width: none;
+	}
+
+	/* --------------------------------------------------------- compact */
+
+	@media (max-width: 900px) {
+		.shell {
+			grid-template-columns: 1fr;
+		}
+
+		.side {
+			position: sticky;
+			z-index: 60;
+			height: auto;
+			flex-direction: row;
+			align-items: center;
+			gap: 12px;
+			padding: 10px 12px;
+			overflow: visible;
+		}
+
+		.side__sub,
+		.side__label,
+		.side__me span:not(.side__avatar) {
+			display: none;
+		}
+
+		.side__head {
+			padding: 0;
+			flex: none;
+		}
+
+		.side__head :global(.logo) {
+			font-size: 1.05rem;
+		}
+
+		.side__nav {
+			display: flex;
+			gap: 4px;
+			overflow-x: auto;
+			scrollbar-width: none;
+			flex: 1;
+		}
+
+		.side__group {
+			display: flex;
+			gap: 4px;
+		}
+
+		.side__link {
+			padding: 8px 10px;
+			white-space: nowrap;
+			font-size: 0.86rem;
+		}
+
+		.side__user {
+			margin: 0;
+			padding: 0;
+			border: 0;
+		}
+
+		.top {
+			position: static;
+		}
+	}
+</style>

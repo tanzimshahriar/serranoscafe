@@ -1,0 +1,5 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["hnd1"],
+  "buildCommand": "npm run migrate -w @serranos/db && npm run build"
+}

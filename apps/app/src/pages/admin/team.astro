@@ -1,0 +1,174 @@
+---
+/**
+ * Staff and admins. Admins create staff accounts and change roles here. Demoting someone or
+ * resetting their password signs them out everywhere.
+ */
+import { and, asc, count, eq, inArray, ne } from 'drizzle-orm';
+import Admin from '../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { account, session, user as users, ROLES, type Role } from '@serranos/db/schema';
+import { hashPassword } from 'better-auth/crypto';
+import { getDb } from '../../lib/db';
+import { afterPost, fail, ok, readFlash, str, type Flash } from '../../lib/http';
+import { audit } from '../../lib/audit';
+import { EMAIL_RE } from '../../lib/newsletter';
+import { when } from '../../lib/time';
+
+const me = Astro.locals.user!;
+const db = getDb();
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+
+	if (intent === 'create') {
+		const name = str(fd, 'name', 60);
+		const email = str(fd, 'email', 254).toLowerCase();
+		const password = str(fd, 'password', 128);
+		const role = (ROLES.includes(str(fd, 'role', 10) as Role) ? str(fd, 'role', 10) : 'staff') as Role;
+		if (!name || !EMAIL_RE.test(email)) flash = fail('Add a name and a valid email.');
+		else if (password.length < 12) flash = fail('Give them a temporary password of at least 12 characters.');
+		else {
+			const [existing] = await db.select().from(users).where(eq(users.email, email));
+			if (existing) {
+				await db.update(users).set({ role }).where(eq(users.id, existing.id));
+				await audit(me, 'team.role', 'user', existing.id, { email, from: existing.role, to: role });
+				flash = ok(`${email} already had an account. They’re now ${role}.`);
+			} else {
+				const id = crypto.randomUUID();
+				await db.batch([
+					db.insert(users).values({ id, name, email, role, emailVerified: true }),
+					db.insert(account).values({ accountId: id, providerId: 'credential', userId: id, password: await hashPassword(password) }),
+				]);
+				await audit(me, 'team.create', 'user', id, { email, role });
+				flash = ok(`${name} can now sign in as ${role}. Ask them to change their password from their account page.`);
+			}
+		}
+	} else if (intent === 'role') {
+		const id = str(fd, 'id', 40);
+		const role = str(fd, 'role', 10) as Role;
+		if (!ROLES.includes(role)) flash = fail('Unknown role.');
+		else if (id === me.id) flash = fail('You can’t change your own role.');
+		else {
+			const [target] = await db.select().from(users).where(eq(users.id, id));
+			if (target?.role === 'admin' && role !== 'admin') {
+				const [{ n }] = await db.select({ n: count() }).from(users).where(and(eq(users.role, 'admin'), ne(users.id, id)));
+				if (n === 0) flash = fail('There must always be at least one admin.');
+			}
+			if (target && !flash) {
+				await db.update(users).set({ role }).where(eq(users.id, id));
+				// Fewer rights take effect now, not when their session next refreshes.
+				if (role !== 'admin') await db.delete(session).where(eq(session.userId, id));
+				await audit(me, 'team.role', 'user', id, { email: target.email, from: target.role, to: role });
+				flash = ok(`${target.name} is now ${role}.`);
+			}
+		}
+	} else if (intent === 'password') {
+		const id = str(fd, 'id', 40);
+		const password = str(fd, 'password', 128);
+		if (password.length < 12) flash = fail('Use at least 12 characters.');
+		else {
+			const [target] = await db.select().from(users).where(eq(users.id, id));
+			if (target) {
+				await db.batch([
+					db.update(account).set({ password: await hashPassword(password) }).where(and(eq(account.userId, id), eq(account.providerId, 'credential'))),
+					db.delete(session).where(eq(session.userId, id)),
+				]);
+				await audit(me, 'team.password_reset', 'user', id, { email: target.email });
+				flash = ok(`New password set for ${target.name}. They’ve been signed out everywhere.`);
+			}
+		}
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const team = await db.select().from(users).where(inArray(users.role, ['admin', 'staff'])).orderBy(asc(users.role), asc(users.name));
+---
+
+<Admin title="Team" eyebrow={`${team.length} people with back-office access`} flash={flash}>
+	<div class="team" id="team" data-region>
+		<div class="table-wrap">
+			<table class="data">
+				<thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Since</th><th>Reset password</th></tr></thead>
+				<tbody>
+					{
+						team.map((u) => (
+							<tr>
+								<td><strong>{u.name}</strong>{u.id === me.id && <span class="muted small"> (you)</span>}</td>
+								<td>{u.email}</td>
+								<td>
+									<form method="post" data-enhance data-autosubmit>
+										<input type="hidden" name="intent" value="role" />
+										<input type="hidden" name="id" value={u.id} />
+										<select class="input" name="role" disabled={u.id === me.id} aria-label={`Role for ${u.name}`}>
+											<option value="admin" selected={u.role === 'admin'}>Admin: everything</option>
+											<option value="staff" selected={u.role === 'staff'}>Staff: orders only</option>
+											<option value="customer">Remove access</option>
+										</select>
+										<noscript><button class="btn btn--sm btn--ghost" type="submit">Save</button></noscript>
+									</form>
+								</td>
+								<td class="small">{when(u.createdAt)}</td>
+								<td>
+									<form method="post" data-enhance class="cluster" style="--gap:6px">
+										<input type="hidden" name="intent" value="password" />
+										<input type="hidden" name="id" value={u.id} />
+										<input class="input" type="password" name="password" minlength="12" maxlength="128" placeholder="New password" autocomplete="new-password" aria-label={`New password for ${u.name}`} required />
+										<button class="btn btn--sm btn--ghost" type="submit" data-confirm={`Set a new password for ${u.name}? They’ll be signed out.`}>Set</button>
+									</form>
+								</td>
+							</tr>
+						))
+					}
+				</tbody>
+			</table>
+		</div>
+
+		<form method="post" data-enhance class="card stack">
+			<input type="hidden" name="intent" value="create" />
+			<h2>Add someone</h2>
+			<div class="team__row">
+				<label class="field"><span>Name</span><input name="name" required maxlength="60" /></label>
+				<label class="field"><span>Email</span><input type="email" name="email" required maxlength="254" /></label>
+				<label class="field"><span>Temporary password</span><input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password" /></label>
+				<label class="field">
+					<span>Role</span>
+					<select name="role">
+						<option value="staff">Staff: orders only</option>
+						<option value="admin">Admin: everything</option>
+					</select>
+				</label>
+				<button class="btn btn--sm" type="submit"><Icon name="plus" /> Add</button>
+			</div>
+			<p class="small muted">Staff see the order board, take orders and mark items sold out. Admins also manage the menu, prices, tables, newsletter, team and settings.</p>
+		</form>
+	</div>
+</Admin>
+
+<style>
+	.team {
+		display: grid;
+		gap: 24px;
+	}
+
+	.team .data select.input,
+	.team .data input.input {
+		min-height: 40px;
+		padding: 8px 12px;
+	}
+
+	.team__row {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+		gap: 12px;
+		align-items: end;
+	}
+
+	@media (max-width: 1000px) {
+		.team__row {
+			grid-template-columns: 1fr 1fr;
+		}
+	}
+</style>

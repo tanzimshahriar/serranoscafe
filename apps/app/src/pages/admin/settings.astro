@@ -1,0 +1,114 @@
+---
+/** Ordering switches: pause everything, or just tables or pickup, and the quoted pickup time. */
+import Admin from '../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { afterPost, bool, int, ok, readFlash, str, type Flash } from '../../lib/http';
+import { getSetting, setSetting } from '../../lib/settings';
+import { audit } from '../../lib/audit';
+import { stripeConfigured } from '../../lib/stripe';
+import { emailConfigured } from '../../lib/email';
+import { deployConfigured } from '../../lib/deploy';
+import { getStorage } from '../../lib/storage';
+
+const user = Astro.locals.user!;
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const next = await setSetting('ordering', {
+		enabled: bool(fd, 'enabled'),
+		tableEnabled: bool(fd, 'tableEnabled'),
+		pickupEnabled: bool(fd, 'pickupEnabled'),
+		pickupMinutes: int(fd, 'pickupMinutes', 5, 120, 20),
+		pausedMessage: str(fd, 'pausedMessage', 140),
+	});
+	await audit(user, 'settings.ordering', 'settings', 'ordering', next);
+	flash = ok('Settings saved. Customers see them within about 20 seconds.');
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const ordering = await getSetting('ordering');
+const checks = [
+	{ label: 'Database', ok: true, hint: 'Connected' },
+	{ label: 'Stripe payments', ok: stripeConfigured(), hint: 'STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET' },
+	{ label: 'Email (Resend)', ok: emailConfigured(), hint: 'RESEND_API_KEY, EMAIL_FROM' },
+	{ label: 'Photo uploads (Blob)', ok: Boolean(getStorage()), hint: 'BLOB_READ_WRITE_TOKEN' },
+	{ label: 'Website rebuilds', ok: deployConfigured(), hint: 'WEBSITE_DEPLOY_HOOK_URL' },
+];
+---
+
+<Admin title="Settings" eyebrow="Ordering & connections" flash={flash}>
+	<div class="settings" id="settings" data-region>
+		<form method="post" data-enhance class="card stack">
+			<h2>Ordering</h2>
+			<label class="row"><input class="switch" type="checkbox" name="enabled" checked={ordering.enabled} /><span><strong>Taking orders</strong><small>Off pauses all customer ordering. Staff can still key in orders.</small></span></label>
+			<label class="row"><input class="switch" type="checkbox" name="tableEnabled" checked={ordering.tableEnabled} /><span><strong>Table QR ordering</strong><small>Customers order from their table.</small></span></label>
+			<label class="row"><input class="switch" type="checkbox" name="pickupEnabled" checked={ordering.pickupEnabled} /><span><strong>Pickup ordering</strong><small>Order ahead online, paid by card.</small></span></label>
+			<label class="field"><span>Quoted pickup time (minutes)</span><input type="number" name="pickupMinutes" value={ordering.pickupMinutes} min="5" max="120" /></label>
+			<label class="field"><span>Message while paused</span><input name="pausedMessage" value={ordering.pausedMessage} maxlength="140" placeholder="e.g. Kitchen’s closed. Back tomorrow at 7am." /></label>
+			<button class="btn" type="submit">Save <Icon name="check" /></button>
+		</form>
+
+		<section class="card stack">
+			<h2>Connections</h2>
+			<ul class="checks">
+				{
+					checks.map((c) => (
+						<li>
+							<span class:list={['pill', c.ok ? 'pill--ok' : 'pill--warn']}>{c.ok ? 'On' : 'Not set'}</span>
+							<span><strong>{c.label}</strong>{!c.ok && <small class="num">{c.hint}</small>}</span>
+						</li>
+					))
+				}
+			</ul>
+		</section>
+	</div>
+</Admin>
+
+<style>
+	.settings {
+		display: grid;
+		grid-template-columns: 1.3fr 1fr;
+		gap: 20px;
+		align-items: start;
+	}
+
+	.row {
+		display: flex;
+		gap: 14px;
+		align-items: flex-start;
+		padding: 12px 0;
+		border-bottom: 1px solid var(--line);
+		cursor: pointer;
+	}
+
+	.row span {
+		display: grid;
+		gap: 2px;
+	}
+
+	.row small,
+	.checks small {
+		display: block;
+		color: var(--muted);
+		font-size: 0.84rem;
+	}
+
+	.checks {
+		display: grid;
+		gap: 12px;
+	}
+
+	.checks li {
+		display: flex;
+		gap: 12px;
+		align-items: flex-start;
+	}
+
+	@media (max-width: 900px) {
+		.settings {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

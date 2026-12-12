@@ -1,0 +1,221 @@
+---
+/**
+ * The order board. Three columns, oldest first. Data loads once per page view; Refresh (or R)
+ * swaps in the latest without reloading, and every action re-renders the board in the same
+ * request.
+ */
+import { and, asc, count, eq, gte, inArray, sql } from 'drizzle-orm';
+import Admin from '../../layouts/Admin.astro';
+import Ticket from '../../components/Ticket.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { orderItems, orders, type OrderItem, type OrderStatus } from '@serranos/db/schema';
+import { formatMoney } from '@serranos/db/money';
+import { getDb } from '../../lib/db';
+import { afterPost, readFlash, type Flash } from '../../lib/http';
+import { handleOrderAction } from '../../lib/admin-orders';
+import { serviceDate } from '../../lib/time';
+import { getSetting } from '../../lib/settings';
+
+const user = Astro.locals.user!;
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	flash = await handleOrderAction(user, await Astro.request.formData());
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const db = getDb();
+const today = serviceDate();
+const live: OrderStatus[] = ['received', 'preparing', 'ready'];
+
+const [active, [stats], [waiting], ordering] = await Promise.all([
+	db.select().from(orders).where(inArray(orders.status, live)).orderBy(asc(orders.createdAt)).limit(200),
+	db
+		.select({ n: count(), revenue: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.totalCents} else 0 end), 0)` })
+		.from(orders)
+		.where(and(eq(orders.serviceDate, today), inArray(orders.status, ['received', 'preparing', 'ready', 'completed']))),
+	db
+		.select({ n: count() })
+		.from(orders)
+		.where(and(eq(orders.status, 'pending_payment'), gte(orders.createdAt, new Date(Date.now() - 45 * 60_000)))),
+	getSetting('ordering'),
+]);
+
+const items = active.length
+	? await db.select().from(orderItems).where(inArray(orderItems.orderId, active.map((o) => o.id)))
+	: [];
+const itemsBy = new Map<string, OrderItem[]>();
+for (const item of items) itemsBy.set(item.orderId, [...(itemsBy.get(item.orderId) ?? []), item]);
+
+const columns = [
+	{ status: 'received', title: 'New', hint: 'Just in' },
+	{ status: 'preparing', title: 'Preparing', hint: 'On the pass' },
+	{ status: 'ready', title: 'Ready', hint: 'To serve or collect' },
+] as const;
+const unpaidCount = active.filter((o) => o.paymentStatus !== 'paid').length;
+---
+
+<Admin title="Orders" eyebrow={`Today · ${new Date().toLocaleDateString('en-AU', { timeZone: 'Australia/Melbourne', weekday: 'long', day: 'numeric', month: 'long' })}`} flash={flash} refresh wide>
+	<a slot="actions" class="btn btn--sm btn--timber" href="/admin/orders/new"><Icon name="plus" /> New order</a>
+
+	<section class="stats" id="stats" data-region aria-label="Today so far">
+		<div class="stat">
+			<span class="label">Orders today</span>
+			<strong class="num">{stats?.n ?? 0}</strong>
+		</div>
+		<div class="stat">
+			<span class="label">Paid today</span>
+			<strong class="num">{formatMoney(Number(stats?.revenue ?? 0))}</strong>
+		</div>
+		<div class="stat">
+			<span class="label">On the board</span>
+			<strong class="num">{active.length}</strong>
+		</div>
+		<div class:list={['stat', { 'stat--warn': unpaidCount > 0 }]}>
+			<span class="label">Unpaid</span>
+			<strong class="num">{unpaidCount}</strong>
+		</div>
+		{
+			(waiting?.n ?? 0) > 0 && (
+				<p class="stat stat--note small muted">
+					{waiting.n} customer{waiting.n === 1 ? ' is' : 's are'} paying online now. Their orders appear here once paid.
+				</p>
+			)
+		}
+		{
+			!ordering.enabled && (
+				<p class="notice stat--note small">
+					<Icon name="clock" /> Online ordering is paused. <a class="link" href="/admin/settings">Turn it back on</a>
+				</p>
+			)
+		}
+	</section>
+
+	<div class="board" id="board" data-region>
+		{
+			columns.map((col) => {
+				const list = active.filter((o) => o.status === col.status);
+				return (
+					<section class="col" data-col={col.status} aria-labelledby={`col-${col.status}`}>
+						<header class="col__head">
+							<h2 id={`col-${col.status}`}>{col.title}</h2>
+							<span class="num col__count">{list.length}</span>
+							<span class="label col__hint">{col.hint}</span>
+						</header>
+						<div class="col__list">
+							{list.length === 0 ? (
+								<p class="col__empty muted small">Nothing here.</p>
+							) : (
+								list.map((order) => <Ticket order={order} items={itemsBy.get(order.id) ?? []} />)
+							)}
+						</div>
+					</section>
+				);
+			})
+		}
+	</div>
+</Admin>
+
+<style>
+	.stats {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: stretch;
+		gap: 10px;
+		margin-bottom: 22px;
+	}
+
+	.stat {
+		display: grid;
+		gap: 4px;
+		min-width: 150px;
+		padding: 14px 18px;
+		border-radius: 16px;
+		background: var(--paper);
+		box-shadow: inset 0 0 0 1px var(--line);
+	}
+
+	.stat strong {
+		font-size: 1.6rem;
+		font-weight: 400;
+		line-height: 1;
+	}
+
+	.stat--warn strong {
+		color: var(--danger);
+	}
+
+	.stat--note {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+		flex: 1 1 260px;
+	}
+
+	.board {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(280px, 1fr));
+		gap: 16px;
+		align-items: start;
+	}
+
+	.col {
+		display: grid;
+		gap: 12px;
+		padding: 12px;
+		border-radius: 22px;
+		background: color-mix(in oklab, var(--paper-3) 55%, transparent);
+		min-height: 300px;
+		align-content: start;
+	}
+
+	.col__head {
+		display: flex;
+		align-items: baseline;
+		gap: 10px;
+		padding: 4px 6px 2px;
+	}
+
+	.col__head h2 {
+		font-size: var(--step-2);
+	}
+
+	.col__count {
+		display: grid;
+		place-items: center;
+		min-width: 28px;
+		height: 28px;
+		padding: 0 8px;
+		border-radius: 999px;
+		background: var(--ink);
+		color: var(--paper);
+		font-size: 0.86rem;
+	}
+
+	.col__hint {
+		margin-left: auto;
+	}
+
+	.col__list {
+		display: grid;
+		gap: 12px;
+	}
+
+	.col__empty {
+		padding: 28px 10px;
+		text-align: center;
+		border: 1.5px dashed var(--line);
+		border-radius: 16px;
+	}
+
+	@media (max-width: 1100px) {
+		.board {
+			grid-template-columns: 1fr;
+		}
+
+		.col {
+			min-height: 0;
+		}
+	}
+</style>

@@ -1,0 +1,198 @@
+---
+import { eq } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { user as users } from '@serranos/db/schema';
+import { formatMoney } from '@serranos/db/money';
+import { getDb } from '../../../lib/db';
+import { isAdmin } from '../../../lib/auth';
+import { afterPost, readFlash, type Flash } from '../../../lib/http';
+import { handleOrderAction } from '../../../lib/admin-orders';
+import { ADVANCE_LABEL, getOrder, STATUS_LABEL } from '../../../lib/orders';
+import { when } from '../../../lib/time';
+
+const me = Astro.locals.user!;
+const id = Astro.params.id ?? '';
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	fd.set('id', id);
+	flash = await handleOrderAction(me, fd);
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const found = await getOrder(id);
+if (!found) return new Response('Order not found', { status: 404 });
+const { order, items } = found;
+const [staff] = order.createdById ? await getDb().select({ name: users.name }).from(users).where(eq(users.id, order.createdById)) : [];
+const closed = order.status === 'completed' || order.status === 'cancelled';
+const sourceLabel = { online: 'Online (pickup)', table: 'Table QR', staff: `Staff${staff ? ` · ${staff.name}` : ''}` }[order.source];
+---
+
+<Admin title={`Order #${order.number}`} eyebrow={when(order.createdAt)} flash={flash} refresh>
+	<a slot="actions" class="btn btn--sm btn--ghost" href="/admin"><Icon name="arrow-left" /> Board</a>
+
+	<div class="detail" id="detail" data-region>
+		<section class="card stack">
+			<div class="spread">
+				<div class="cluster">
+					<span class="pill pill--ink">{STATUS_LABEL[order.status]}</span>
+					<span class:list={['pill', order.paymentStatus === 'paid' ? 'pill--ok' : order.paymentStatus === 'refunded' ? 'pill--line' : 'pill--danger']}>
+						{order.paymentStatus === 'paid' ? `Paid · ${order.paymentMethod === 'stripe' ? 'online' : order.paymentMethod}` : order.paymentStatus === 'refunded' ? 'Refunded' : 'Unpaid'}
+					</span>
+					<span class="pill pill--timber">{order.type === 'dine_in' ? `Table ${order.tableLabel}` : 'Pickup'}</span>
+				</div>
+				<strong class="num detail__total">{formatMoney(order.totalCents)}</strong>
+			</div>
+			<ul class="lines">
+				{
+					items.map((i) => (
+						<li>
+							<span class="num">{i.quantity}×</span>
+							<span>
+								{i.name}
+								{i.note && <em>{i.note}</em>}
+							</span>
+							<span class="num muted">{formatMoney(i.unitPriceCents)}</span>
+							<span class="num">{formatMoney(i.lineTotalCents)}</span>
+						</li>
+					))
+				}
+			</ul>
+			{order.notes && <p class="notice">“{order.notes}”</p>}
+			<div class="cluster">
+				{
+					ADVANCE_LABEL[order.status] && (
+						<form method="post" data-enhance>
+							<input type="hidden" name="intent" value="advance" />
+							<input type="hidden" name="from" value={order.status} />
+							<button class="btn btn--sm" type="submit">{ADVANCE_LABEL[order.status]} <Icon name="arrow" /></button>
+						</form>
+					)
+				}
+				{
+					['preparing', 'ready', 'completed'].includes(order.status) && (
+						<form method="post" data-enhance>
+							<input type="hidden" name="intent" value="back" />
+							<button class="btn btn--sm btn--ghost" type="submit">Move back a step</button>
+						</form>
+					)
+				}
+				{
+					order.paymentStatus === 'unpaid' && order.status !== 'pending_payment' && (
+						<form method="post" data-enhance class="cluster">
+							<input type="hidden" name="intent" value="paid" />
+							<button class="btn btn--sm btn--ghost" type="submit" name="method" value="card"><Icon name="card" /> Paid by card</button>
+							<button class="btn btn--sm btn--ghost" type="submit" name="method" value="cash"><Icon name="cash" /> Paid cash</button>
+						</form>
+					)
+				}
+				{
+					!closed && (
+						<form method="post" data-enhance>
+							<input type="hidden" name="intent" value="cancel" />
+							<button class="btn btn--sm btn--danger" type="submit" data-confirm={`Cancel order #${order.number}?`}>Cancel order</button>
+						</form>
+					)
+				}
+				{
+					isAdmin(me) && order.paymentStatus === 'paid' && (
+						<form method="post" data-enhance>
+							<input type="hidden" name="intent" value="refund" />
+							<button
+								class="btn btn--sm btn--danger"
+								type="submit"
+								data-confirm={`Refund ${formatMoney(order.totalCents)} for #${order.number}?${order.paymentMethod === 'stripe' ? ' The money goes back to their card.' : ''}`}
+							>
+								Refund {formatMoney(order.totalCents)}
+							</button>
+						</form>
+					)
+				}
+			</div>
+		</section>
+
+		<aside class="card stack">
+			<h2>Customer</h2>
+			<dl class="facts">
+				<dt>Name</dt>
+				<dd>{order.customerName}</dd>
+				{order.customerPhone && (<><dt>Phone</dt><dd><a class="link" href={`tel:${order.customerPhone.replace(/[^\d+]/g, '')}`}>{order.customerPhone}</a></dd></>)}
+				{order.customerEmail && (<><dt>Email</dt><dd><a class="link" href={`mailto:${order.customerEmail}`}>{order.customerEmail}</a></dd></>)}
+				<dt>Source</dt>
+				<dd>{sourceLabel}</dd>
+				<dt>Placed</dt>
+				<dd>{when(order.createdAt)}</dd>
+				{order.paidAt && (<><dt>Paid</dt><dd>{when(order.paidAt)}</dd></>)}
+				{order.completedAt && (<><dt>Completed</dt><dd>{when(order.completedAt)}</dd></>)}
+				{order.stripePaymentIntentId && (<><dt>Stripe</dt><dd class="num small">{order.stripePaymentIntentId}</dd></>)}
+			</dl>
+		</aside>
+	</div>
+</Admin>
+
+<style>
+	.detail {
+		display: grid;
+		grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+		gap: 20px;
+		align-items: start;
+	}
+
+	.detail__total {
+		font-size: 1.6rem;
+		font-weight: 400;
+	}
+
+	.lines {
+		display: grid;
+		border-top: 1px solid var(--line);
+	}
+
+	.lines li {
+		display: grid;
+		grid-template-columns: 2.4rem 1fr auto 6rem;
+		gap: 12px;
+		padding: 12px 0;
+		border-bottom: 1px dashed var(--line);
+	}
+
+	.lines li > :last-child {
+		text-align: right;
+	}
+
+	.lines em {
+		display: block;
+		font-style: normal;
+		font-size: 0.86rem;
+		color: var(--beet);
+	}
+
+	.facts {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 10px 18px;
+	}
+
+	.facts dt {
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--muted);
+		padding-top: 3px;
+	}
+
+	.facts dd {
+		margin: 0;
+		overflow-wrap: anywhere;
+	}
+
+	@media (max-width: 900px) {
+		.detail {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

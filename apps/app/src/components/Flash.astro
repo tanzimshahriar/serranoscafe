@@ -1,0 +1,10 @@
+---
+import type { Flash } from '../lib/http';
+
+interface Props {
+	flash: Flash | null;
+}
+const { flash } = Astro.props;
+---
+
+{flash && <p data-flash={flash.kind} hidden>{flash.message}</p>}

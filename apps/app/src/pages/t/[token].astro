@@ -1,0 +1,43 @@
+---
+/** Where a table's QR code lands. The token is unguessable; regenerating it retires a printed card. */
+import Shop from '../../layouts/Shop.astro';
+import OrderMenu from '../../components/OrderMenu.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { cacheMenuPage, loadMenu } from '../../lib/menu';
+import { getSetting } from '../../lib/settings';
+import { findTableByToken } from '../../lib/orders';
+import { stripeConfigured } from '../../lib/stripe';
+
+const token = Astro.params.token ?? '';
+const [table, menu, ordering] = await Promise.all([findTableByToken(token), loadMenu(), getSetting('ordering')]);
+if (table) cacheMenuPage(Astro.response.headers);
+else Astro.response.status = 404;
+---
+
+{
+	table ? (
+		<Shop title={`Table ${table.label} · Serranos Cafe`} context={`Table ${table.label}`} home={`/t/${table.token}`}>
+			<OrderMenu menu={menu} ordering={ordering} table={{ label: table.label, token: table.token }} stripeReady={stripeConfigured()} />
+		</Shop>
+	) : (
+		<Shop title="Table not found · Serranos Cafe">
+			<section class="lost">
+				<p class="label">QR code</p>
+				<h1 class="title">This code’s gone stale.</h1>
+				<p class="muted">The card on your table may have been replaced. Ask any of us and we’ll sort you out, or order for pickup.</p>
+				<a class="btn" href="/">Order for pickup <Icon name="arrow" /></a>
+			</section>
+		</Shop>
+	)
+}
+
+<style>
+	.lost {
+		display: grid;
+		justify-items: start;
+		gap: 16px;
+		max-width: 640px;
+		margin-inline: auto;
+		padding: clamp(48px, 10vw, 120px) var(--gutter);
+	}
+</style>

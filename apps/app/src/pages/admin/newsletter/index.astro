@@ -1,0 +1,241 @@
+---
+/** The subscriber list and campaigns. */
+import { and, count, desc, eq, like, type SQL } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { campaigns, subscribers, SUBSCRIBER_STATUSES, type SubscriberStatus } from '@serranos/db/schema';
+import { randomToken } from '@serranos/db/tokens';
+import { getDb } from '../../../lib/db';
+import { afterPost, fail, ok, readFlash, str, type Flash } from '../../../lib/http';
+import { audit } from '../../../lib/audit';
+import { EMAIL_RE, normalizeEmail, subscriberStats } from '../../../lib/newsletter';
+import { emailConfigured } from '../../../lib/email';
+import { when } from '../../../lib/time';
+
+const user = Astro.locals.user!;
+const db = getDb();
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+	if (intent === 'add') {
+		const email = normalizeEmail(str(fd, 'email', 254));
+		if (!EMAIL_RE.test(email)) flash = fail('That email doesn’t look right.');
+		else if (fd.get('consent') !== 'on') flash = fail('Tick the box to confirm they asked to join.');
+		else {
+			const name = str(fd, 'name', 60) || null;
+			await db
+				.insert(subscribers)
+				.values({ email, name, status: 'subscribed', source: 'admin', token: randomToken(), confirmedAt: new Date() })
+				.onConflictDoUpdate({ target: subscribers.email, set: { status: 'subscribed', confirmedAt: new Date(), unsubscribedAt: null } });
+			await audit(user, 'newsletter.add', 'subscriber', null, { email });
+			flash = ok(`${email} is subscribed.`);
+		}
+	} else if (intent === 'unsubscribe') {
+		const id = str(fd, 'id', 40);
+		const [row] = await db.update(subscribers).set({ status: 'unsubscribed', unsubscribedAt: new Date() }).where(eq(subscribers.id, id)).returning();
+		if (row) {
+			await audit(user, 'newsletter.remove', 'subscriber', id, { email: row.email });
+			flash = ok(`${row.email} unsubscribed.`);
+		}
+	} else if (intent === 'delete') {
+		// Right to be forgotten: removes the address entirely.
+		const id = str(fd, 'id', 40);
+		const [row] = await db.delete(subscribers).where(eq(subscribers.id, id)).returning();
+		if (row) {
+			await audit(user, 'newsletter.delete', 'subscriber', id, { email: row.email });
+			flash = ok(`${row.email} deleted from the list.`);
+		}
+	} else if (intent === 'new-campaign') {
+		const [row] = await db
+			.insert(campaigns)
+			.values({ subject: 'Something new at Serranos', body: 'Write your message here.\n\nBlank lines start a new paragraph.', createdById: user.id })
+			.returning();
+		const res = afterPost(Astro, null, `/admin/newsletter/${row.id}`);
+		if (res) return res;
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const params = Astro.url.searchParams;
+const q = (params.get('q') ?? '').trim().toLowerCase().slice(0, 100);
+const status = SUBSCRIBER_STATUSES.includes(params.get('status') as SubscriberStatus) ? (params.get('status') as SubscriberStatus) : null;
+const page = Math.max(1, Number(params.get('page')) || 1);
+const PER = 50;
+const where: SQL[] = [];
+if (status) where.push(eq(subscribers.status, status));
+if (q) where.push(like(subscribers.email, `%${q.replace(/[%_]/g, '')}%`));
+
+const [stats, list, [{ n: matching }], recent] = await Promise.all([
+	subscriberStats(),
+	db.select().from(subscribers).where(and(...where)).orderBy(desc(subscribers.createdAt)).limit(PER).offset((page - 1) * PER),
+	db.select({ n: count() }).from(subscribers).where(and(...where)),
+	db.select().from(campaigns).orderBy(desc(campaigns.createdAt)).limit(20),
+]);
+const pages = Math.max(1, Math.ceil(matching / PER));
+const qs = (p: number) => `?${new URLSearchParams({ ...(q && { q }), ...(status && { status }), page: String(p) })}`;
+---
+
+<Admin title="Newsletter" eyebrow={`${stats.subscribed} subscribed`} flash={flash} refresh>
+	<Fragment slot="actions">
+		<a class="btn btn--sm btn--ghost" href="/admin/newsletter/export.csv"><Icon name="arrow-down" /> Export CSV</a>
+		<form method="post" data-enhance>
+			<input type="hidden" name="intent" value="new-campaign" />
+			<button class="btn btn--sm btn--timber" type="submit"><Icon name="mail" /> New email</button>
+		</form>
+	</Fragment>
+
+	{!emailConfigured() && <p class="notice" style="margin-bottom:18px">Email isn’t connected yet. Set RESEND_API_KEY and EMAIL_FROM to send anything.</p>}
+
+	<div class="news" id="news" data-region>
+		<section class="cluster stats">
+			<div class="card stat"><span class="label">Subscribed</span><strong class="num">{stats.subscribed}</strong></div>
+			<div class="card stat"><span class="label">Waiting to confirm</span><strong class="num">{stats.pending}</strong></div>
+			<div class="card stat"><span class="label">Unsubscribed</span><strong class="num">{stats.unsubscribed}</strong></div>
+		</section>
+
+		<section class="stack">
+			<h2>Emails</h2>
+			<div class="table-wrap">
+				{
+					recent.length === 0 ? (
+						<p class="empty"><strong>No emails yet.</strong>Start one with “New email”.</p>
+					) : (
+						<table class="data">
+							<thead><tr><th>Subject</th><th>Status</th><th>Sent</th><th class="right">Delivered</th></tr></thead>
+							<tbody>
+								{recent.map((c) => (
+									<tr>
+										<td><a class="link" href={`/admin/newsletter/${c.id}`}>{c.subject}</a></td>
+										<td><span class:list={['pill', c.status === 'sent' ? 'pill--ok' : c.status === 'sending' ? 'pill--warn' : 'pill--line']}>{c.status}</span></td>
+										<td class="small">{c.sentAt ? when(c.sentAt) : '—'}</td>
+										<td class="right num">{c.status === 'draft' ? '—' : `${c.sentCount}/${c.recipientCount}`}{c.failedCount > 0 && <span class="muted"> ({c.failedCount} failed)</span>}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					)
+				}
+			</div>
+		</section>
+
+		<section class="stack">
+			<div class="spread">
+				<h2>Subscribers</h2>
+				<form method="get" class="cluster finder">
+					<input class="input" type="search" name="q" value={q} placeholder="Search email" aria-label="Search email" />
+					<select class="input" name="status" aria-label="Status">
+						<option value="">All</option>
+						{SUBSCRIBER_STATUSES.map((s) => <option value={s} selected={s === status}>{s}</option>)}
+					</select>
+					<button class="btn btn--sm btn--ghost" type="submit">Filter</button>
+				</form>
+			</div>
+			<div class="table-wrap">
+				{
+					list.length === 0 ? (
+						<p class="empty"><strong>No one here.</strong>Sign-ups from the website footer, checkout and accounts appear here.</p>
+					) : (
+						<table class="data">
+							<thead><tr><th>Email</th><th>Name</th><th>Status</th><th>From</th><th>Joined</th><th /></tr></thead>
+							<tbody>
+								{list.map((s) => (
+									<tr>
+										<td>{s.email}</td>
+										<td>{s.name ?? '—'}</td>
+										<td><span class:list={['pill', s.status === 'subscribed' ? 'pill--ok' : s.status === 'pending' ? 'pill--warn' : 'pill--line']}>{s.status}</span></td>
+										<td class="small muted">{s.source}</td>
+										<td class="small">{when(s.createdAt)}</td>
+										<td class="right">
+											<form method="post" data-enhance class="cluster" style="--gap:6px;justify-content:flex-end">
+												<input type="hidden" name="id" value={s.id} />
+												{s.status !== 'unsubscribed' && <button class="btn btn--sm btn--ghost" type="submit" name="intent" value="unsubscribe">Unsubscribe</button>}
+												<button class="icon-btn" type="submit" name="intent" value="delete" aria-label={`Delete ${s.email}`} data-confirm={`Delete ${s.email} from the list entirely?`}><Icon name="trash" /></button>
+											</form>
+										</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					)
+				}
+			</div>
+			{pages > 1 && (
+				<nav class="cluster" aria-label="Pages">
+					{page > 1 && <a class="btn btn--sm btn--ghost" href={qs(page - 1)}>Previous</a>}
+					<span class="label">Page {page} of {pages}</span>
+					{page < pages && <a class="btn btn--sm btn--ghost" href={qs(page + 1)}>Next</a>}
+				</nav>
+			)}
+		</section>
+
+		<form method="post" data-enhance class="card adder">
+			<input type="hidden" name="intent" value="add" />
+			<h3>Add someone by hand</h3>
+			<div class="adder__row">
+				<label class="field"><span>Email</span><input type="email" name="email" required maxlength="254" /></label>
+				<label class="field"><span>Name</span><input name="name" maxlength="60" /></label>
+				<button class="btn btn--sm" type="submit"><Icon name="plus" /> Add</button>
+			</div>
+			<label class="check small"><input type="checkbox" name="consent" required /> They asked to join (e.g. signed the paper list at the counter).</label>
+		</form>
+	</div>
+</Admin>
+
+<style>
+	.news {
+		display: grid;
+		gap: 28px;
+	}
+
+	.stats {
+		--gap: 12px;
+	}
+
+	.stat {
+		display: grid;
+		gap: 4px;
+		min-width: 170px;
+		padding: 16px 20px;
+	}
+
+	.stat strong {
+		font-size: 1.7rem;
+		font-weight: 400;
+		line-height: 1;
+	}
+
+	.finder .input {
+		width: auto;
+		min-height: 40px;
+		padding: 8px 12px;
+	}
+
+	.finder input {
+		width: 16rem !important;
+	}
+
+	.news h2 {
+		font-size: var(--step-2);
+	}
+
+	.adder {
+		display: grid;
+		gap: 12px;
+	}
+
+	.adder__row {
+		display: grid;
+		grid-template-columns: 2fr 1fr auto;
+		gap: 12px;
+		align-items: end;
+	}
+
+	@media (max-width: 700px) {
+		.adder__row {
+			grid-template-columns: 1fr;
+		}
+	}
+</style>

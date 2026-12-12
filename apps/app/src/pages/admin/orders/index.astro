@@ -1,0 +1,111 @@
+---
+/** Every order, newest first: by day, with search by number, name or phone. */
+import { and, desc, eq, like, or, sql } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { orders, ORDER_STATUSES, type OrderStatus } from '@serranos/db/schema';
+import { formatMoney } from '@serranos/db/money';
+import { getDb } from '../../../lib/db';
+import { STATUS_LABEL } from '../../../lib/orders';
+import { addDays, clock, serviceDate } from '../../../lib/time';
+
+const params = Astro.url.searchParams;
+const today = serviceDate();
+const date = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') ?? '') ? params.get('date')! : today;
+const q = (params.get('q') ?? '').trim().slice(0, 60);
+const status = ORDER_STATUSES.includes(params.get('status') as OrderStatus) ? (params.get('status') as OrderStatus) : null;
+
+const filters = [eq(orders.serviceDate, date)];
+if (status) filters.push(eq(orders.status, status));
+if (q) {
+	const n = Number(q.replace('#', ''));
+	const pattern = `%${q.replace(/[%_]/g, '')}%`;
+	filters.push(or(like(orders.customerName, pattern), like(orders.customerPhone, pattern), ...(Number.isInteger(n) && n > 0 ? [eq(orders.number, n)] : []))!);
+}
+
+const db = getDb();
+const [rows, [totals]] = await Promise.all([
+	db.select().from(orders).where(and(...filters)).orderBy(desc(orders.createdAt)).limit(300),
+	db
+		.select({
+			n: sql<number>`count(*)`,
+			paid: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.totalCents} else 0 end), 0)`,
+			unpaid: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'unpaid' and ${orders.status} not in ('cancelled', 'pending_payment') then ${orders.totalCents} else 0 end), 0)`,
+		})
+		.from(orders)
+		.where(eq(orders.serviceDate, date)),
+]);
+const dayLabel = new Date(`${date}T12:00:00Z`).toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+const link = (d: string) => `?date=${d}${q ? `&q=${encodeURIComponent(q)}` : ''}${status ? `&status=${status}` : ''}`;
+---
+
+<Admin title="Order history" eyebrow={dayLabel} refresh>
+	<form class="filters card card--flat" method="get">
+		<div class="cluster">
+			<a class="icon-btn" href={link(addDays(date, -1))} aria-label="Previous day"><Icon name="arrow-left" /></a>
+			<label class="field"><span>Day</span><input type="date" name="date" value={date} max={today} /></label>
+			{date !== today && <a class="icon-btn" href={link(addDays(date, 1))} aria-label="Next day"><Icon name="arrow" /></a>}
+		</div>
+		<label class="field filters__q"><span>Search</span><input type="search" name="q" value={q} placeholder="#12, name or phone" /></label>
+		<label class="field">
+			<span>Status</span>
+			<select name="status">
+				<option value="">Any</option>
+				{ORDER_STATUSES.map((s) => <option value={s} selected={s === status}>{STATUS_LABEL[s]}</option>)}
+			</select>
+		</label>
+		<button class="btn btn--sm" type="submit">Show</button>
+	</form>
+
+	<div id="history" data-region class="stack">
+		<div class="cluster">
+			<span class="pill pill--line">{totals?.n ?? 0} orders</span>
+			<span class="pill pill--ok">Paid {formatMoney(Number(totals?.paid ?? 0))}</span>
+			{Number(totals?.unpaid) > 0 && <span class="pill pill--danger">Unpaid {formatMoney(Number(totals?.unpaid))}</span>}
+		</div>
+		<div class="table-wrap">
+			{
+				rows.length === 0 ? (
+					<p class="empty"><strong>No orders.</strong>Nothing matches for this day.</p>
+				) : (
+					<table class="data">
+						<thead>
+							<tr><th>#</th><th>Time</th><th>Where</th><th>Customer</th><th>Status</th><th>Payment</th><th class="right">Total</th></tr>
+						</thead>
+						<tbody>
+							{rows.map((o) => (
+								<tr>
+									<td><a class="link num" href={`/admin/orders/${o.id}`}>#{o.number}</a></td>
+									<td class="num small">{clock(o.createdAt)}</td>
+									<td>{o.type === 'dine_in' ? `Table ${o.tableLabel}` : 'Pickup'}</td>
+									<td>{o.customerName}</td>
+									<td><span class="pill pill--line">{STATUS_LABEL[o.status]}</span></td>
+									<td>
+										<span class:list={['pill', o.paymentStatus === 'paid' ? 'pill--ok' : o.paymentStatus === 'refunded' ? 'pill--line' : 'pill--danger']}>
+											{o.paymentStatus === 'paid' ? (o.paymentMethod === 'stripe' ? 'Online' : o.paymentMethod) : o.paymentStatus}
+										</span>
+									</td>
+									<td class="right num">{formatMoney(o.totalCents)}</td>
+								</tr>
+							))}
+						</tbody>
+					</table>
+				)
+			}
+		</div>
+	</div>
+</Admin>
+
+<style>
+	.filters {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: end;
+		gap: 14px;
+		margin-bottom: 20px;
+	}
+
+	.filters__q {
+		flex: 1 1 220px;
+	}
+</style>

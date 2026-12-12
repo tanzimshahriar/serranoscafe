@@ -1,0 +1,144 @@
+---
+/** Menu sections (Brekkie, Drinks…): names, order, and whether dietary filters apply. */
+import { asc, count, eq } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { categories, menuItems } from '@serranos/db/schema';
+import { getDb } from '../../../lib/db';
+import { isAdmin } from '../../../lib/auth';
+import { afterPost, bool, fail, int, ok, readFlash, str, type Flash } from '../../../lib/http';
+import { audit } from '../../../lib/audit';
+import { rebuildWebsite } from '../../../lib/deploy';
+
+const user = Astro.locals.user!;
+if (!isAdmin(user)) return new Response('Only an admin can edit the menu.', { status: 403 });
+const db = getDb();
+let flash: Flash | null = readFlash(Astro.url);
+
+const slugify = (s: string) => s.toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+	const id = str(fd, 'id', 40);
+	const title = str(fd, 'title', 50);
+	const data = {
+		title,
+		kicker: str(fd, 'kicker', 60),
+		slug: slugify(str(fd, 'slug', 40) || title),
+		sortOrder: int(fd, 'sortOrder', 0, 100_000, 0),
+		filterable: bool(fd, 'filterable'),
+	};
+
+	try {
+		if (intent === 'delete') {
+			const [{ n }] = await db.select({ n: count() }).from(menuItems).where(eq(menuItems.categoryId, id));
+			if (n > 0) flash = fail(`Move or delete its ${n} item${n === 1 ? '' : 's'} first.`);
+			else {
+				const [row] = await db.delete(categories).where(eq(categories.id, id)).returning();
+				if (row) {
+					await audit(user, 'section.delete', 'category', id, { title: row.title });
+					await rebuildWebsite(user, `Deleted section ${row.title}`);
+					flash = ok(`${row.title} deleted.`);
+				}
+			}
+		} else if (!title || !data.slug) {
+			flash = fail('Give the section a name.');
+		} else if (intent === 'create') {
+			const [row] = await db.insert(categories).values(data).returning();
+			await audit(user, 'section.create', 'category', row.id, data);
+			await rebuildWebsite(user, `Added section ${row.title}`);
+			flash = ok(`${row.title} added.`);
+		} else if (intent === 'update') {
+			const [row] = await db.update(categories).set(data).where(eq(categories.id, id)).returning();
+			if (row) {
+				await audit(user, 'section.update', 'category', id, data);
+				await rebuildWebsite(user, `Updated section ${row.title}`);
+				flash = ok(`${row.title} saved.`);
+			}
+		}
+	} catch (err) {
+		flash = String(err).includes('UNIQUE') ? fail('Another section already uses that web address (slug).') : fail('Couldn’t save that section.');
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const rows = await db
+	.select({ section: categories, items: count(menuItems.id) })
+	.from(categories)
+	.leftJoin(menuItems, eq(menuItems.categoryId, categories.id))
+	.groupBy(categories.id)
+	.orderBy(asc(categories.sortOrder), asc(categories.title));
+const nextSort = (rows.at(-1)?.section.sortOrder ?? 0) + 10;
+---
+
+<Admin title="Sections" eyebrow="Menu" flash={flash}>
+	<a slot="actions" class="btn btn--sm btn--ghost" href="/admin/menu"><Icon name="arrow-left" /> Items</a>
+
+	<div class="stack" style="--gap:12px" id="sections" data-region>
+		{
+			rows.map(({ section, items }) => (
+				<form method="post" data-enhance class="card sec">
+					<input type="hidden" name="id" value={section.id} />
+					<label class="field"><span>Name</span><input name="title" value={section.title} required maxlength="50" /></label>
+					<label class="field"><span>Kicker</span><input name="kicker" value={section.kicker} maxlength="60" /></label>
+					<label class="field"><span>Slug</span><input name="slug" value={section.slug} maxlength="40" pattern="[a-z0-9-]+" /></label>
+					<label class="field sec__sort"><span>Order</span><input type="number" name="sortOrder" value={section.sortOrder} min="0" step="10" /></label>
+					<label class="check small sec__filter"><input type="checkbox" name="filterable" checked={section.filterable} /> Dietary filters</label>
+					<div class="cluster sec__actions">
+						<span class="label">{items} items</span>
+						<button class="btn btn--sm" type="submit" name="intent" value="update">Save</button>
+						<button class="icon-btn" type="submit" name="intent" value="delete" aria-label={`Delete ${section.title}`} data-confirm={`Delete the ${section.title} section?`} disabled={items > 0} title={items > 0 ? 'Move its items first' : 'Delete'}>
+							<Icon name="trash" />
+						</button>
+					</div>
+				</form>
+			))
+		}
+
+		<form method="post" data-enhance class="card sec sec--new">
+			<input type="hidden" name="intent" value="create" />
+			<label class="field"><span>New section</span><input name="title" required maxlength="50" placeholder="e.g. Specials" /></label>
+			<label class="field"><span>Kicker</span><input name="kicker" maxlength="60" placeholder="One short line" /></label>
+			<label class="field"><span>Slug</span><input name="slug" maxlength="40" placeholder="auto" pattern="[a-z0-9-]*" /></label>
+			<label class="field sec__sort"><span>Order</span><input type="number" name="sortOrder" value={nextSort} min="0" step="10" /></label>
+			<label class="check small sec__filter"><input type="checkbox" name="filterable" checked /> Dietary filters</label>
+			<div class="cluster sec__actions"><button class="btn btn--sm btn--timber" type="submit"><Icon name="plus" /> Add section</button></div>
+		</form>
+	</div>
+</Admin>
+
+<style>
+	.sec {
+		display: grid;
+		grid-template-columns: 1.3fr 1.5fr 1fr 6rem auto auto;
+		align-items: end;
+		gap: 14px;
+	}
+
+	.sec__filter {
+		min-height: 48px;
+	}
+
+	.sec__actions {
+		justify-content: flex-end;
+		min-height: 48px;
+	}
+
+	.sec--new {
+		background: var(--paper-2);
+		box-shadow: inset 0 0 0 1.5px var(--line);
+		border-style: dashed;
+	}
+
+	@media (max-width: 1100px) {
+		.sec {
+			grid-template-columns: 1fr 1fr;
+		}
+
+		.sec__actions {
+			grid-column: 1 / -1;
+		}
+	}
+</style>

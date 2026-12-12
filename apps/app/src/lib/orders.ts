@@ -1,0 +1,318 @@
+/**
+ * Orders. Every price is read from the database at the moment of ordering: the browser only
+ * ever sends item ids and quantities, never amounts.
+ */
+import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
+import {
+	counters,
+	diningTables,
+	menuItems,
+	orderItems,
+	orders,
+	type Order,
+	type OrderItem,
+	type OrderSource,
+	type OrderStatus,
+	type OrderType,
+	type PaymentMethod,
+} from '@serranos/db/schema';
+import { CURRENCY } from '@serranos/db/money';
+import { PUBLIC_APP_URL } from 'astro:env/server';
+import { getDb } from './db';
+import { serviceDate } from './time';
+import { getStripe } from './stripe';
+import { sendEmail } from './email';
+import { orderEmail } from './email-templates';
+import { getSetting } from './settings';
+
+export const MAX_LINES = 40;
+export const MAX_QTY = 30;
+
+export interface CartLine {
+	id: string;
+	qty: number;
+	note?: string;
+}
+
+export interface PricedLine {
+	menuItemId: string;
+	name: string;
+	unitPriceCents: number;
+	quantity: number;
+	note: string | null;
+	lineTotalCents: number;
+}
+
+export type PriceResult =
+	| { ok: true; lines: PricedLine[]; subtotalCents: number }
+	| { ok: false; error: string; unavailable?: string[] };
+
+/** Prices a cart against the live menu. Rejects unknown, hidden and sold-out items. */
+export async function priceCart(cart: CartLine[]): Promise<PriceResult> {
+	if (!cart.length) return { ok: false, error: 'Your order is empty.' };
+	if (cart.length > MAX_LINES) return { ok: false, error: 'That is a very big order. Please ask at the counter.' };
+
+	const ids = [...new Set(cart.map((l) => l.id))];
+	const rows = await getDb().select().from(menuItems).where(inArray(menuItems.id, ids));
+	const byId = new Map(rows.map((r) => [r.id, r]));
+
+	const unavailable: string[] = [];
+	const lines: PricedLine[] = [];
+	for (const line of cart) {
+		const item = byId.get(line.id);
+		if (!item || !item.published) {
+			unavailable.push(item?.name ?? 'An item');
+			continue;
+		}
+		if (!item.available) {
+			unavailable.push(item.name);
+			continue;
+		}
+		const quantity = Math.min(MAX_QTY, Math.max(1, Math.floor(line.qty)));
+		lines.push({
+			menuItemId: item.id,
+			name: item.name,
+			unitPriceCents: item.priceCents,
+			quantity,
+			note: line.note?.trim().slice(0, 140) || null,
+			lineTotalCents: item.priceCents * quantity,
+		});
+	}
+	if (unavailable.length) {
+		return {
+			ok: false,
+			error: `${unavailable.join(', ')} ${unavailable.length === 1 ? 'is' : 'are'} sold out right now. We’ve taken ${unavailable.length === 1 ? 'it' : 'them'} out of your order.`,
+			unavailable: cart.filter((l) => !byId.get(l.id)?.available || !byId.get(l.id)?.published).map((l) => l.id),
+		};
+	}
+	return { ok: true, lines, subtotalCents: lines.reduce((n, l) => n + l.lineTotalCents, 0) };
+}
+
+/** Today's next ticket number. One atomic statement, so two tills never get the same number. */
+async function nextOrderNumber(date: string): Promise<number> {
+	const [row] = await getDb()
+		.insert(counters)
+		.values({ key: `order:${date}`, value: 1 })
+		.onConflictDoUpdate({ target: counters.key, set: { value: sql`${counters.value} + 1` } })
+		.returning({ value: counters.value });
+	return row.value;
+}
+
+export async function findTableByToken(token: string) {
+	if (!token || token.length > 64) return null;
+	const [table] = await getDb()
+		.select()
+		.from(diningTables)
+		.where(and(eq(diningTables.token, token), eq(diningTables.active, true)));
+	return table ?? null;
+}
+
+export interface NewOrder {
+	type: OrderType;
+	source: OrderSource;
+	paymentMethod: PaymentMethod;
+	/** Staff orders taken as cash/card are paid on the spot. */
+	paid?: boolean;
+	table?: { id: string; label: string } | null;
+	customerName: string;
+	customerPhone?: string | null;
+	customerEmail?: string | null;
+	notes?: string | null;
+	userId?: string | null;
+	createdById?: string | null;
+	lines: PricedLine[];
+	subtotalCents: number;
+}
+
+export async function createOrder(input: NewOrder): Promise<Order> {
+	const db = getDb();
+	const date = serviceDate();
+	const number = await nextOrderNumber(date);
+	const id = crypto.randomUUID();
+	const now = new Date();
+	const awaitingStripe = input.paymentMethod === 'stripe';
+
+	const [[order]] = await db.batch([
+		db
+			.insert(orders)
+			.values({
+				id,
+				number,
+				serviceDate: date,
+				type: input.type,
+				source: input.source,
+				status: awaitingStripe ? 'pending_payment' : 'received',
+				paymentStatus: input.paid ? 'paid' : 'unpaid',
+				paymentMethod: input.paymentMethod,
+				paidAt: input.paid ? now : null,
+				tableId: input.table?.id ?? null,
+				tableLabel: input.table?.label ?? null,
+				customerName: input.customerName,
+				customerPhone: input.customerPhone || null,
+				customerEmail: input.customerEmail || null,
+				notes: input.notes || null,
+				userId: input.userId ?? null,
+				createdById: input.createdById ?? null,
+				subtotalCents: input.subtotalCents,
+				totalCents: input.subtotalCents,
+			})
+			.returning(),
+		db.insert(orderItems).values(input.lines.map((l) => ({ ...l, orderId: id }))),
+	]);
+	return order;
+}
+
+export async function getOrder(id: string): Promise<{ order: Order; items: OrderItem[] } | null> {
+	if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
+	const db = getDb();
+	const [[order], items] = await Promise.all([
+		db.select().from(orders).where(eq(orders.id, id)),
+		db.select().from(orderItems).where(eq(orderItems.orderId, id)).orderBy(asc(orderItems.id)),
+	]);
+	return order ? { order, items } : null;
+}
+
+export const orderUrl = (id: string) => `${PUBLIC_APP_URL}/order/${id}`;
+
+/* --------------------------------------------------------------- stripe */
+
+/** Opens (or reopens) a Stripe Checkout session for an order still waiting on payment. */
+export async function startCheckout(order: Order, items: Pick<OrderItem, 'name' | 'unitPriceCents' | 'quantity'>[]): Promise<string> {
+	const stripe = getStripe();
+
+	if (order.stripeSessionId) {
+		const existing = await stripe.checkout.sessions.retrieve(order.stripeSessionId);
+		if (existing.status === 'open' && existing.url) return existing.url;
+		if (existing.status === 'complete') return `${orderUrl(order.id)}?session_id=${existing.id}`;
+	}
+
+	const session = await stripe.checkout.sessions.create(
+		{
+			mode: 'payment',
+			currency: CURRENCY,
+			line_items: items.map((i) => ({
+				quantity: i.quantity,
+				price_data: { currency: CURRENCY, unit_amount: i.unitPriceCents, product_data: { name: i.name } },
+			})),
+			customer_email: order.customerEmail || undefined,
+			client_reference_id: order.id,
+			metadata: { orderId: order.id, number: String(order.number) },
+			payment_intent_data: {
+				description: `Serranos order #${order.number}${order.tableLabel ? ` · table ${order.tableLabel}` : ' · pickup'}`,
+				metadata: { orderId: order.id },
+			},
+			success_url: `${orderUrl(order.id)}?session_id={CHECKOUT_SESSION_ID}`,
+			cancel_url: `${orderUrl(order.id)}?cancelled=1`,
+			expires_at: Math.floor(Date.now() / 1000) + 30 * 60,
+		},
+		{ idempotencyKey: `checkout-${order.id}-${order.stripeSessionId ?? 'first'}` },
+	);
+	await getDb().update(orders).set({ stripeSessionId: session.id }).where(eq(orders.id, order.id));
+	return session.url!;
+}
+
+/**
+ * Marks an order paid once Stripe confirms it. Called by the webhook and by the success page
+ * (whichever arrives first); the `ne(paid)` guard makes the second call a no-op.
+ */
+export async function markPaidFromStripe(session: {
+	id: string;
+	client_reference_id: string | null;
+	metadata?: Record<string, string> | null;
+	payment_status: string;
+	amount_total: number | null;
+	currency: string | null;
+	payment_intent: string | { id: string } | null;
+}): Promise<Order | null> {
+	if (session.payment_status !== 'paid') return null;
+	const orderId = session.client_reference_id ?? session.metadata?.orderId;
+	if (!orderId) return null;
+	const found = await getOrder(orderId);
+	if (!found) return null;
+	const { order } = found;
+
+	if (session.amount_total !== order.totalCents || session.currency !== CURRENCY) {
+		console.error('stripe amount mismatch', { orderId, expected: order.totalCents, got: session.amount_total });
+		return null;
+	}
+
+	const [updated] = await getDb()
+		.update(orders)
+		.set({
+			paymentStatus: 'paid',
+			paidAt: new Date(),
+			status: order.status === 'pending_payment' || order.status === 'cancelled' ? 'received' : order.status,
+			stripeSessionId: session.id,
+			stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id,
+		})
+		.where(and(eq(orders.id, orderId), ne(orders.paymentStatus, 'paid')))
+		.returning();
+
+	if (updated) await sendOrderConfirmation(updated, found.items);
+	return updated ?? order;
+}
+
+/** An abandoned Stripe session: the order never reached the kitchen, so cancel it. */
+export async function expireCheckout(sessionId: string) {
+	await getDb()
+		.update(orders)
+		.set({ status: 'cancelled' })
+		.where(and(eq(orders.stripeSessionId, sessionId), eq(orders.status, 'pending_payment')));
+}
+
+export async function sendOrderConfirmation(order: Order, items?: OrderItem[]) {
+	if (!order.customerEmail) return;
+	try {
+		const lines = items ?? (await getOrder(order.id))?.items ?? [];
+		const { pickupMinutes } = await getSetting('ordering');
+		await sendEmail({
+			to: order.customerEmail,
+			...orderEmail({
+				number: order.number,
+				type: order.type,
+				tableLabel: order.tableLabel,
+				items: lines,
+				totalCents: order.totalCents,
+				paid: order.paymentStatus === 'paid',
+				pickupMinutes,
+				url: orderUrl(order.id),
+			}),
+		});
+	} catch (err) {
+		console.error('order email failed', order.id, err);
+	}
+}
+
+/* --------------------------------------------------------------- status */
+
+/** The kitchen's flow. Anything can be cancelled until it is completed. */
+export const NEXT_STATUS: Partial<Record<OrderStatus, OrderStatus>> = {
+	received: 'preparing',
+	preparing: 'ready',
+	ready: 'completed',
+};
+
+export const STATUS_LABEL: Record<OrderStatus, string> = {
+	pending_payment: 'Awaiting payment',
+	received: 'New',
+	preparing: 'Preparing',
+	ready: 'Ready',
+	completed: 'Completed',
+	cancelled: 'Cancelled',
+};
+
+export const ADVANCE_LABEL: Partial<Record<OrderStatus, string>> = {
+	received: 'Start preparing',
+	preparing: 'Mark ready',
+	ready: 'Complete',
+};
+
+export async function setOrderStatus(id: string, to: OrderStatus, from?: OrderStatus) {
+	const where = from ? and(eq(orders.id, id), eq(orders.status, from)) : eq(orders.id, id);
+	const [row] = await getDb()
+		.update(orders)
+		.set({ status: to, ...(to === 'completed' && { completedAt: new Date() }) })
+		.where(where)
+		.returning();
+	return row ?? null;
+}

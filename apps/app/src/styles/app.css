@@ -1,0 +1,700 @@
+@import '@serranos/brand/tokens.css';
+
+/*
+ * The ordering app and back office. Same paper, ink and timber as the website, same type,
+ * same slash; tuned for doing things rather than scrolling: denser, calmer motion.
+ */
+
+:root {
+	--ok: #2f8a48;
+	--ok-bg: #dcebd9;
+	--warn-bg: #f4e2c9;
+	--danger: var(--beet);
+	--danger-bg: #f3d9e1;
+	--field: color-mix(in oklab, var(--paper) 55%, white);
+	--r-sm: 10px;
+	--r: 16px;
+	--r-lg: 24px;
+	--shadow: 0 1px 0 color-mix(in oklab, var(--ink) 6%, transparent), 0 18px 40px -28px rgb(20 17 14 / 0.45);
+}
+
+html {
+	-webkit-text-size-adjust: 100%;
+	text-size-adjust: 100%;
+	scroll-padding-top: 96px;
+}
+
+body {
+	font-size: 1rem;
+}
+
+[hidden] {
+	display: none !important;
+}
+
+/* ------------------------------------------------------------- layout */
+
+.stack {
+	display: grid;
+	gap: var(--gap, 16px);
+	align-content: start;
+}
+
+.cluster {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--gap, 10px);
+}
+
+.spread {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.muted {
+	color: var(--muted);
+}
+
+.small {
+	font-size: 0.86rem;
+}
+
+.num {
+	font-family: var(--font-mono);
+	font-variant-numeric: tabular-nums;
+	letter-spacing: -0.01em;
+}
+
+.label {
+	font-family: var(--font-mono);
+	font-size: 0.72rem;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--muted);
+}
+
+.title {
+	font-family: var(--font-display);
+	font-size: var(--step-3);
+	line-height: 0.95;
+	letter-spacing: -0.035em;
+}
+
+.title .slash-glyph {
+	background: var(--timber);
+}
+
+/* ------------------------------------------------------------- buttons */
+
+.btn--sm {
+	padding: 0.72em 1.05em;
+	font-size: 0.86rem;
+}
+
+.btn--block {
+	width: 100%;
+	justify-content: center;
+}
+
+.btn--timber {
+	--btn-bg: var(--timber-2);
+	--btn-fg: var(--ink);
+	--btn-hover: var(--ink);
+}
+
+.btn--timber:hover,
+.btn--timber:focus-visible {
+	color: var(--paper);
+}
+
+.btn--danger {
+	--btn-bg: transparent;
+	--btn-fg: var(--danger);
+	--btn-hover: var(--danger);
+	box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--danger) 45%, transparent);
+}
+
+.btn--danger:hover,
+.btn--danger:focus-visible {
+	color: var(--paper);
+}
+
+.btn[disabled],
+.btn[aria-disabled='true'] {
+	opacity: 0.45;
+	pointer-events: none;
+}
+
+form[aria-busy='true'] .btn[type='submit'],
+form[aria-busy='true'] button:not([type]) {
+	opacity: 0.6;
+	pointer-events: none;
+}
+
+.icon-btn {
+	display: inline-grid;
+	place-items: center;
+	width: 40px;
+	height: 40px;
+	border-radius: 50%;
+	box-shadow: inset 0 0 0 1px var(--line);
+	transition:
+		background-color 0.3s,
+		color 0.3s,
+		transform 0.4s var(--ease-out);
+}
+
+.icon-btn:hover {
+	background: var(--ink);
+	color: var(--paper);
+}
+
+.icon-btn .btn__icon {
+	width: 18px;
+	height: 18px;
+}
+
+.link {
+	text-decoration: underline;
+	text-decoration-thickness: 1px;
+	text-underline-offset: 3px;
+	text-decoration-color: color-mix(in oklab, currentColor 35%, transparent);
+	transition: color 0.3s;
+}
+
+.link:hover {
+	color: var(--timber-text);
+}
+
+/* -------------------------------------------------------------- forms */
+
+.field {
+	display: grid;
+	gap: 7px;
+}
+
+.field > span:first-child,
+.field legend {
+	font-family: var(--font-mono);
+	font-size: 0.72rem;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--muted);
+	padding: 0;
+}
+
+.field small {
+	color: var(--muted);
+	font-size: 0.8rem;
+}
+
+fieldset {
+	border: 0;
+	padding: 0;
+	min-width: 0;
+}
+
+.input,
+.field input:not([type='checkbox'], [type='radio'], [type='file']),
+.field select,
+.field textarea {
+	width: 100%;
+	min-height: 48px;
+	padding: 12px 14px;
+	border: 0;
+	border-radius: var(--r-sm);
+	background: var(--field);
+	box-shadow: inset 0 0 0 1px var(--line);
+	color: var(--ink);
+	font: inherit;
+	font-size: 1rem;
+	transition: box-shadow 0.2s;
+}
+
+.field textarea {
+	min-height: 96px;
+	resize: vertical;
+	line-height: 1.5;
+}
+
+.input:focus,
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+	outline: none;
+	box-shadow:
+		inset 0 0 0 1.5px var(--ink),
+		0 0 0 4px color-mix(in oklab, var(--timber) 28%, transparent);
+}
+
+.field :user-invalid {
+	box-shadow: inset 0 0 0 1.5px var(--danger);
+}
+
+.input--price {
+	width: 7.5rem;
+	min-height: 40px;
+	padding: 8px 10px 8px 22px;
+	font-family: var(--font-mono);
+	text-align: right;
+}
+
+.price-wrap {
+	position: relative;
+	display: inline-block;
+}
+
+.price-wrap::before {
+	content: '$';
+	position: absolute;
+	left: 11px;
+	top: 50%;
+	transform: translateY(-50%);
+	color: var(--muted);
+	font-family: var(--font-mono);
+	font-size: 0.85rem;
+	pointer-events: none;
+}
+
+.check {
+	display: inline-flex;
+	align-items: center;
+	gap: 10px;
+	cursor: pointer;
+	font-size: 0.95rem;
+}
+
+.check input {
+	appearance: none;
+	flex: none;
+	width: 22px;
+	height: 22px;
+	margin: 0;
+	border-radius: 7px;
+	box-shadow: inset 0 0 0 1.5px var(--line), inset 0 0 0 1.5px color-mix(in oklab, var(--ink) 30%, transparent);
+	background: var(--field);
+	display: grid;
+	place-items: center;
+	transition: background-color 0.2s;
+}
+
+.check input::after {
+	content: '';
+	width: 11px;
+	height: 6px;
+	border-left: 2px solid var(--paper);
+	border-bottom: 2px solid var(--paper);
+	transform: translateY(-1px) rotate(-45deg) scale(0);
+	transition: transform 0.25s var(--ease-out);
+}
+
+.check input:checked {
+	background: var(--ink);
+	box-shadow: none;
+}
+
+.check input:checked::after {
+	transform: translateY(-1px) rotate(-45deg) scale(1);
+}
+
+/* Toggle switch: a checkbox that submits its own form. */
+.switch {
+	appearance: none;
+	position: relative;
+	flex: none;
+	width: 44px;
+	height: 26px;
+	margin: 0;
+	border-radius: 999px;
+	background: var(--paper-3);
+	cursor: pointer;
+	transition: background-color 0.3s var(--ease-out);
+}
+
+.switch::after {
+	content: '';
+	position: absolute;
+	top: 3px;
+	left: 3px;
+	width: 20px;
+	height: 20px;
+	border-radius: 50%;
+	background: var(--paper);
+	box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+	transition: transform 0.35s var(--ease-out);
+}
+
+.switch:checked {
+	background: var(--ink);
+}
+
+.switch:checked::after {
+	transform: translateX(18px);
+}
+
+/* Big radio cards (payment choice, order type). */
+.choice {
+	position: relative;
+	display: grid;
+	grid-template-columns: auto 1fr;
+	align-items: center;
+	gap: 4px 12px;
+	padding: 14px 16px;
+	border-radius: var(--r);
+	box-shadow: inset 0 0 0 1px var(--line);
+	background: var(--field);
+	cursor: pointer;
+	transition:
+		box-shadow 0.25s,
+		background-color 0.25s;
+}
+
+.choice input {
+	appearance: none;
+	grid-row: span 2;
+	width: 20px;
+	height: 20px;
+	margin: 0;
+	border-radius: 50%;
+	box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--ink) 35%, transparent);
+	transition: box-shadow 0.25s var(--ease-out);
+}
+
+.choice input:checked {
+	box-shadow: inset 0 0 0 6px var(--ink);
+}
+
+.choice:has(input:checked) {
+	box-shadow: inset 0 0 0 1.5px var(--ink);
+	background: var(--paper);
+}
+
+.choice strong {
+	font-weight: 600;
+}
+
+.choice small {
+	grid-column: 2;
+	color: var(--muted);
+	font-size: 0.84rem;
+}
+
+.choice:has(input:disabled) {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+/* -------------------------------------------------------------- cards */
+
+.card {
+	background: var(--paper);
+	border-radius: var(--r-lg);
+	box-shadow: inset 0 0 0 1px var(--line);
+	padding: clamp(18px, 2.4vw, 28px);
+}
+
+.card--flat {
+	background: var(--paper-2);
+	box-shadow: none;
+}
+
+.card h2,
+.card h3 {
+	font-size: var(--step-1);
+	letter-spacing: -0.02em;
+}
+
+/* ------------------------------------------------------------- badges */
+
+.pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 5px 10px 4px;
+	border-radius: 999px;
+	font-family: var(--font-mono);
+	font-size: 0.68rem;
+	letter-spacing: 0.07em;
+	text-transform: uppercase;
+	line-height: 1.2;
+	white-space: nowrap;
+	background: var(--paper-3);
+	color: var(--ink);
+}
+
+.pill--ink {
+	background: var(--ink);
+	color: var(--paper);
+}
+
+.pill--timber {
+	background: var(--timber-2);
+	color: var(--ink);
+}
+
+.pill--ok {
+	background: var(--ok-bg);
+	color: #1d5a2e;
+}
+
+.pill--warn {
+	background: var(--warn-bg);
+	color: var(--timber-text);
+}
+
+.pill--danger {
+	background: var(--danger-bg);
+	color: #7d1640;
+}
+
+.pill--line {
+	background: transparent;
+	box-shadow: inset 0 0 0 1px var(--line);
+	color: var(--muted);
+}
+
+/* ------------------------------------------------------------- notices */
+
+.notice {
+	display: flex;
+	gap: 12px;
+	align-items: flex-start;
+	padding: 14px 16px;
+	border-radius: var(--r);
+	background: var(--warn-bg);
+	color: var(--ink);
+	font-size: 0.94rem;
+}
+
+.notice--error {
+	background: var(--danger-bg);
+}
+
+.notice--ok {
+	background: var(--ok-bg);
+}
+
+.notice .btn__icon {
+	flex: none;
+	margin-top: 2px;
+}
+
+/* Toast: flash messages slide up on the slash. */
+.toasts {
+	position: fixed;
+	left: 50%;
+	bottom: max(20px, env(safe-area-inset-bottom));
+	z-index: 1200;
+	display: grid;
+	gap: 8px;
+	width: min(92vw, 420px);
+	transform: translateX(-50%);
+	pointer-events: none;
+}
+
+.toast {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 14px 18px;
+	border-radius: var(--r);
+	background: var(--ink);
+	color: var(--paper);
+	box-shadow: 0 20px 40px -18px rgb(0 0 0 / 0.6);
+	font-size: 0.94rem;
+	pointer-events: auto;
+	animation: toast-in 0.6s var(--ease-out) both;
+}
+
+.toast::before {
+	content: '';
+	flex: none;
+	width: 2px;
+	height: 1.1em;
+	background: var(--timber-2);
+	transform: rotate(var(--slash));
+}
+
+.toast[data-kind='error']::before {
+	background: #ff7aa8;
+}
+
+.toast.is-leaving {
+	animation: toast-out 0.4s var(--ease-io) both;
+}
+
+@keyframes toast-in {
+	from {
+		opacity: 0;
+		transform: translateY(16px);
+		clip-path: polygon(0 0, 0 0, -10% 100%, -10% 100%);
+	}
+	to {
+		opacity: 1;
+		transform: none;
+		clip-path: polygon(0 0, 110% 0, 100% 100%, -10% 100%);
+	}
+}
+
+@keyframes toast-out {
+	to {
+		opacity: 0;
+		transform: translateY(10px);
+	}
+}
+
+/* ------------------------------------------------------------- tables */
+
+.table-wrap {
+	overflow-x: auto;
+	border-radius: var(--r);
+	box-shadow: inset 0 0 0 1px var(--line);
+	background: var(--paper);
+}
+
+.data {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 0.94rem;
+}
+
+.data th {
+	padding: 12px 14px;
+	text-align: left;
+	font-family: var(--font-mono);
+	font-weight: 400;
+	font-size: 0.7rem;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--muted);
+	border-bottom: 1px solid var(--line);
+	white-space: nowrap;
+}
+
+.data td {
+	padding: 12px 14px;
+	border-bottom: 1px solid var(--line);
+	vertical-align: middle;
+}
+
+.data tr:last-child td {
+	border-bottom: 0;
+}
+
+.data tbody tr {
+	transition: background-color 0.2s;
+}
+
+.data tbody tr:hover {
+	background: color-mix(in oklab, var(--paper-2) 60%, transparent);
+}
+
+.data .right {
+	text-align: right;
+}
+
+.empty {
+	padding: clamp(32px, 6vw, 64px) 20px;
+	text-align: center;
+	color: var(--muted);
+}
+
+.empty strong {
+	display: block;
+	margin-bottom: 6px;
+	font-family: var(--font-display);
+	font-weight: 400;
+	font-size: var(--step-2);
+	color: var(--ink);
+	letter-spacing: -0.02em;
+}
+
+/* ------------------------------------------------------------- photos */
+
+.thumb {
+	flex: none;
+	width: var(--size, 52px);
+	height: var(--size, 52px);
+	border-radius: 50%;
+	object-fit: cover;
+	background: var(--paper-3);
+}
+
+.thumb--slash {
+	border-radius: 12px;
+	clip-path: polygon(18% 0, 100% 0, 82% 100%, 0 100%);
+}
+
+/* Refresh button spins while its request is in flight. */
+[data-refresh][aria-busy='true'] .btn__icon {
+	animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+/* A region being replaced dims for a beat. */
+[data-region][aria-busy='true'] {
+	opacity: 0.55;
+	transition: opacity 0.2s;
+}
+
+/* Quantity stepper: used on server-rendered dishes and on cart lines the browser builds. */
+
+.stepper {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 3px;
+	border-radius: 999px;
+	transition: background-color 0.3s;
+}
+
+.stepper[data-active='true'] {
+	background: var(--ink);
+	color: var(--paper);
+}
+
+.stepper__btn {
+	display: grid;
+	place-items: center;
+	width: 38px;
+	height: 38px;
+	border-radius: 50%;
+	transition:
+		background-color 0.25s,
+		transform 0.4s var(--ease-out);
+}
+
+.stepper__btn--add {
+	background: var(--ink);
+	color: var(--paper);
+}
+
+.stepper[data-active='true'] .stepper__btn--add {
+	background: var(--timber-2);
+	color: var(--ink);
+}
+
+.stepper__btn:active {
+	transform: scale(0.88);
+}
+
+.stepper__btn .btn__icon {
+	width: 18px;
+	height: 18px;
+}
+
+.stepper__qty {
+	min-width: 1.6em;
+	text-align: center;
+	font-size: 0.95rem;
+}
+

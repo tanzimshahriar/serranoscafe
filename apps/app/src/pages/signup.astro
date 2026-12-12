@@ -1,0 +1,77 @@
+---
+import Shop from '../layouts/Shop.astro';
+import AuthCard from '../components/AuthCard.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { auth, forwardCookies, safeNext } from '../lib/auth';
+import { bool, str } from '../lib/http';
+import { throttle } from '../lib/throttle';
+import { EMAIL_RE, requestSubscription } from '../lib/newsletter';
+
+const next = safeNext(Astro.url.searchParams.get('next'), '/account');
+if (Astro.locals.user) return Astro.redirect(next, 303);
+
+let error = '';
+let name = '';
+let email = '';
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	name = str(fd, 'name', 60);
+	email = str(fd, 'email', 254).toLowerCase();
+	const password = str(fd, 'password', 128);
+	const newsletter = bool(fd, 'newsletter');
+
+	if (!name) error = 'Tell us your name.';
+	else if (!EMAIL_RE.test(email)) error = 'That email doesn’t look right.';
+	else if (password.length < 10) error = 'Use at least 10 characters for your password.';
+	else if (!(await throttle('signup-ip', Astro.clientAddress, 10, 3600))) error = 'Too many sign-ups from here. Try again later.';
+	else {
+		try {
+			const { headers, response } = await auth.api.signUpEmail({
+				body: { name, email, password },
+				headers: Astro.request.headers,
+				returnHeaders: true,
+			});
+			if (newsletter) {
+				await requestSubscription({ email, name, source: 'signup', userId: response.user.id }).catch((err) =>
+					console.error('newsletter signup failed', err),
+				);
+			}
+			const out = new Response(null, Astro.redirect(next, 303));
+			forwardCookies(headers, out.headers);
+			return out;
+		} catch {
+			// Don't reveal whether an account already exists.
+			error = 'We couldn’t create that account. If you already have one, sign in or reset your password.';
+		}
+	}
+	Astro.response.status = 400;
+}
+---
+
+<Shop title="Create an account · Serranos">
+	<AuthCard eyebrow="New here" title="Make it yours." lede="Keep your orders in one place and check out faster.">
+		{error && <p class="notice notice--error" role="alert"><Icon name="close" /> {error}</p>}
+		<form method="post" class="stack">
+			<label class="field">
+				<span>Name</span>
+				<input name="name" value={name} autocomplete="name" required maxlength="60" />
+			</label>
+			<label class="field">
+				<span>Email</span>
+				<input type="email" name="email" value={email} autocomplete="email" required maxlength="254" />
+			</label>
+			<label class="field">
+				<span>Password</span>
+				<input type="password" name="password" autocomplete="new-password" required minlength="10" maxlength="128" />
+				<small>At least 10 characters.</small>
+			</label>
+			<label class="check small">
+				<input type="checkbox" name="newsletter" />
+				Send me new dishes and specials now and then. Unsubscribe any time.
+			</label>
+			<button class="btn btn--block" type="submit">Create account <Icon name="arrow" /></button>
+		</form>
+		<p slot="foot">Already have one? <a href={`/login?next=${encodeURIComponent(next)}`}>Sign in</a></p>
+	</AuthCard>
+</Shop>

@@ -1,0 +1,706 @@
+---
+/**
+ * The customer ordering screen, shared by pickup (/) and table QR (/t/[token]) ordering.
+ * Server-rendered menu; the cart lives in the browser (src/scripts/cart.ts) and only talks to
+ * the server once, at checkout.
+ */
+import Icon from '@serranos/brand/Icon.astro';
+import DishPhoto from './DishPhoto.astro';
+import { formatCents, formatMoney } from '@serranos/db/money';
+import type { MenuSectionWithItems } from '@serranos/db/menu';
+import type { OrderingSettings } from '../lib/settings';
+
+interface Props {
+	menu: MenuSectionWithItems[];
+	ordering: OrderingSettings;
+	table: { label: string; token: string } | null;
+	stripeReady: boolean;
+}
+
+const { menu, ordering, table, stripeReady } = Astro.props;
+const mode = table ? 'dine_in' : 'pickup';
+const open = ordering.enabled && (table ? ordering.tableEnabled : ordering.pickupEnabled);
+const pad = (n: number) => String(n).padStart(2, '0');
+const tagLabel = { V: 'Vegetarian', GFO: 'Gluten-free option' } as const;
+---
+
+<div class="om" data-order-menu data-mode={mode} data-table={table?.token} data-open={String(open)}>
+	<section class="om__hero">
+		<p class="label om__eyebrow">
+			{table ? <>Table {table.label} · dine in</> : <>Pickup · ready in about {ordering.pickupMinutes} min</>}
+		</p>
+		<h1 class="om__title">
+			<span>Order</span>
+			<span class="om__title-row">
+				<span class="om__slash" aria-hidden="true"></span>
+				<span>{table ? <>to table {table.label}.</> : <>ahead.</>}</span>
+			</span>
+		</h1>
+		<p class="om__lede muted">
+			{
+				table
+					? 'Pick what you like, send it to the kitchen, and we’ll bring it over. Pay now by card or at the counter.'
+					: 'Order and pay here, then walk in and grab it from the counter. 100% halal, always.'
+			}
+		</p>
+		{
+			!open && (
+				<p class="notice om__paused" role="status">
+					<Icon name="clock" />
+					<span>
+						<strong>We’re not taking {table ? 'table' : 'online'} orders right now.</strong>{' '}
+						{ordering.pausedMessage || 'Have a look at the menu, or order at the counter.'}
+					</span>
+				</p>
+			)
+		}
+		<p class="notice notice--ok om__recent" data-recent hidden></p>
+		<noscript><p class="notice">Ordering needs JavaScript. You can still browse the menu, or order at the counter.</p></noscript>
+	</section>
+
+	<nav class="om__cats" aria-label="Menu sections">
+		<ol>
+			{
+				menu.map((s, i) => (
+					<li>
+						<a href={`#s-${s.slug}`} data-cat-link={s.slug} aria-current={i === 0 ? 'true' : undefined}>
+							{s.title}
+						</a>
+					</li>
+				))
+			}
+		</ol>
+	</nav>
+
+	<div class="om__menu">
+		{
+			menu.map((section, si) => (
+				<section class="om__section" id={`s-${section.slug}`} data-cat={section.slug} aria-labelledby={`h-${section.slug}`}>
+					<header class="om__section-head">
+						<span class="num om__section-num">{pad(si + 1)}</span>
+						<h2 id={`h-${section.slug}`}>{section.title}</h2>
+						{section.kicker && <p class="label">{section.kicker}</p>}
+					</header>
+					<ul class="om__items">
+						{section.items.map((item) => (
+							<li
+								class="dish"
+								data-dish={item.id}
+								data-name={item.name}
+								data-price={item.priceCents}
+								data-available={String(item.available)}
+							>
+								<DishPhoto item={item} size={160} class="dish__photo" />
+								<div class="dish__body">
+									<h3 class="dish__name">
+										{item.name}
+										{item.badge && <span class="pill pill--ink dish__badge">{item.badge}</span>}
+									</h3>
+									{item.description && <p class="dish__desc">{item.description}</p>}
+									{item.tags.length > 0 && (
+										<ul class="dish__tags" aria-label="Dietary">
+											{item.tags.map((t) => (
+												<li class="pill pill--line" title={tagLabel[t]}>
+													<span aria-hidden="true">{t}</span>
+													<span class="sr-only">{tagLabel[t]}</span>
+												</li>
+											))}
+										</ul>
+									)}
+								</div>
+								<div class="dish__buy">
+									<span class="num dish__price">
+										{item.pricePrefix && <span class="dish__prefix">{item.pricePrefix} </span>}
+										<span class="dish__dollar" aria-hidden="true">$</span>
+										{formatCents(item.priceCents)}
+									</span>
+									{item.available ? (
+										open && (
+											<div class="stepper" data-stepper>
+												<button type="button" class="stepper__btn" data-dec aria-label={`One less ${item.name}`} hidden>
+													<Icon name="minus" />
+												</button>
+												<span class="num stepper__qty" data-qty aria-live="polite" hidden>0</span>
+												<button type="button" class="stepper__btn stepper__btn--add" data-inc aria-label={`Add ${item.name}`}>
+													<Icon name="plus" />
+												</button>
+											</div>
+										)
+									) : (
+										<span class="pill pill--danger">Sold out</span>
+									)}
+								</div>
+							</li>
+						))}
+					</ul>
+				</section>
+			))
+		}
+	</div>
+
+	{
+		open && (
+			<>
+				<button type="button" class="cartbar" data-cart-open hidden>
+					<span class="cartbar__count num" data-cart-count>0</span>
+					<span class="cartbar__label">View order</span>
+					<span class="cartbar__total num" data-cart-total>$0.00</span>
+				</button>
+
+				<dialog class="cart" data-cart aria-labelledby="cart-title">
+					<form class="cart__form" method="post" action="/checkout" data-checkout novalidate>
+						<header class="cart__head">
+							<div>
+								<p class="label">{table ? `Table ${table.label}` : 'Pickup'}</p>
+								<h2 id="cart-title">Your order</h2>
+							</div>
+							<button type="button" class="icon-btn" data-cart-close aria-label="Close">
+								<Icon name="close" />
+							</button>
+						</header>
+
+						<div class="cart__scroll">
+							<ul class="cart__lines" data-cart-lines />
+							<p class="cart__empty muted" data-cart-empty>Nothing here yet. Tap + on anything you like.</p>
+
+							<div class="cart__fields stack">
+								<label class="field">
+									<span>Your name</span>
+									<input name="name" autocomplete="name" required maxlength="60" data-remember />
+								</label>
+								<label class="field">
+									<span>Mobile {table ? <small>(optional)</small> : null}</span>
+									<input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="20" required={!table} data-remember />
+								</label>
+								<label class="field">
+									<span>Email <small>(for your receipt)</small></span>
+									<input name="email" type="email" autocomplete="email" maxlength="254" data-remember />
+								</label>
+								<label class="field">
+									<span>Anything we should know?</span>
+									<textarea name="notes" maxlength="500" rows="2" placeholder="Allergies, no onion, extra hot…" />
+								</label>
+
+								{table ? (
+									<fieldset class="field">
+										<legend>Payment</legend>
+										<div class="stack" style="--gap:8px">
+											<label class="choice">
+												<input type="radio" name="payment" value="stripe" checked={stripeReady} disabled={!stripeReady} />
+												<strong>Pay now</strong>
+												<small>Card, Apple Pay or Google Pay</small>
+											</label>
+											<label class="choice">
+												<input type="radio" name="payment" value="counter" checked={!stripeReady} />
+												<strong>Pay at the counter</strong>
+												<small>Settle up on your way out</small>
+											</label>
+										</div>
+									</fieldset>
+								) : (
+									<input type="hidden" name="payment" value="stripe" />
+								)}
+
+								<label class="check small">
+									<input type="checkbox" name="newsletter" />
+									Email me new dishes and specials now and then.
+								</label>
+							</div>
+						</div>
+
+						<footer class="cart__foot">
+							<p class="notice notice--error" data-cart-error role="alert" hidden />
+							<div class="spread cart__total">
+								<span>Total</span>
+								<span class="num" data-cart-sum>{formatMoney(0)}</span>
+							</div>
+							<input type="hidden" name="cart" data-cart-input />
+							<input type="hidden" name="type" value={mode} />
+							{table && <input type="hidden" name="table" value={table.token} />}
+							<button class="btn btn--block cart__submit" type="submit" data-cart-submit>
+								<span data-submit-label>{table ? 'Send to the kitchen' : 'Pay'}</span>
+								<Icon name="arrow" />
+							</button>
+							{!table && !stripeReady && <p class="small muted">Online payment isn’t set up yet.</p>}
+						</footer>
+					</form>
+				</dialog>
+			</>
+		)
+	}
+</div>
+
+<script>
+	import '../scripts/cart';
+</script>
+
+<style>
+	.om {
+		max-width: 1180px;
+		margin-inline: auto;
+		padding: 0 var(--gutter) 140px;
+	}
+
+	/* -------------------------------------------------------------- hero */
+
+	.om__hero {
+		display: grid;
+		gap: 14px;
+		padding: clamp(28px, 6vw, 72px) 0 clamp(24px, 4vw, 40px);
+	}
+
+	.om__eyebrow {
+		color: var(--timber-text);
+	}
+
+	.om__title {
+		display: grid;
+		font-size: clamp(3.4rem, 1.6rem + 9vw, 8.5rem);
+		line-height: 0.86;
+		letter-spacing: -0.05em;
+		animation: rise 0.9s var(--ease-out) both;
+	}
+
+	.om__title-row {
+		display: flex;
+		align-items: center;
+		gap: 0.14em;
+		padding-left: 0.6em;
+	}
+
+	.om__slash {
+		flex: none;
+		width: max(2px, 0.03em);
+		height: 0.8em;
+		background: var(--timber);
+		transform: rotate(var(--slash));
+	}
+
+	@keyframes rise {
+		from {
+			clip-path: inset(0 0 100% 0);
+			transform: translateY(0.3em);
+		}
+		to {
+			clip-path: inset(-0.2em -0.2em -0.3em -0.2em);
+			transform: none;
+		}
+	}
+
+	.om__lede {
+		max-width: 44ch;
+	}
+
+	.om__paused,
+	.om__recent {
+		max-width: 620px;
+	}
+
+	.om__recent a {
+		font-weight: 600;
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+
+	/* -------------------------------------------------------- categories */
+
+	.om__cats {
+		position: sticky;
+		top: 61px;
+		z-index: 30;
+		margin: 0 calc(var(--gutter) * -1);
+		padding: 10px var(--gutter);
+		background: color-mix(in oklab, var(--paper) 90%, transparent);
+		-webkit-backdrop-filter: blur(12px);
+		backdrop-filter: blur(12px);
+		border-bottom: 1px solid var(--line);
+		overflow-x: auto;
+		scrollbar-width: none;
+	}
+
+	.om__cats::-webkit-scrollbar {
+		display: none;
+	}
+
+	.om__cats ol {
+		display: flex;
+		gap: 6px;
+		width: max-content;
+	}
+
+	.om__cats a {
+		display: block;
+		padding: 8px 14px;
+		border-radius: 999px;
+		box-shadow: inset 0 0 0 1px var(--line);
+		font-weight: 600;
+		font-size: 0.88rem;
+		white-space: nowrap;
+		transition:
+			background-color 0.3s,
+			color 0.3s;
+	}
+
+	.om__cats a[aria-current='true'] {
+		background: var(--ink);
+		color: var(--paper);
+		box-shadow: none;
+	}
+
+	/* -------------------------------------------------------------- menu */
+
+	.om__menu {
+		display: grid;
+		gap: clamp(48px, 7vw, 88px);
+		padding-top: clamp(28px, 4vw, 48px);
+	}
+
+	.om__section {
+		scroll-margin-top: 130px;
+	}
+
+	.om__section-head {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		align-items: end;
+		gap: 2px 16px;
+		padding-bottom: 14px;
+		border-bottom: 1.5px solid var(--ink);
+	}
+
+	.om__section-num {
+		grid-row: span 2;
+		align-self: start;
+		padding-top: 0.5em;
+		font-size: 0.78rem;
+		color: var(--timber-text);
+	}
+
+	.om__section-head h2 {
+		font-size: var(--step-3);
+	}
+
+	.om__items {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 480px), 1fr));
+		column-gap: 40px;
+	}
+
+	.dish {
+		position: relative;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		grid-template-areas: 'body buy';
+		align-items: start;
+		gap: 14px;
+		padding: 18px 0;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.dish:has(.dish__photo) {
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		grid-template-areas: 'photo body buy';
+	}
+
+	.dish[data-available='false'] .dish__body,
+	.dish[data-available='false'] :global(.dish__photo),
+	.dish[data-available='false'] .dish__price {
+		opacity: 0.45;
+	}
+
+	.dish :global(.dish__photo) {
+		grid-area: photo;
+		width: 76px;
+		height: 76px;
+		border-radius: 14px;
+		object-fit: cover;
+		clip-path: polygon(16% 0, 100% 0, 84% 100%, 0 100%);
+		background: var(--paper-3);
+	}
+
+	.dish__body {
+		grid-area: body;
+		display: grid;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.dish__name {
+		font-size: var(--step-1);
+		line-height: 1.08;
+		letter-spacing: -0.02em;
+	}
+
+	.dish__badge {
+		margin-left: 6px;
+		vertical-align: 0.25em;
+		font-size: 0.6rem;
+	}
+
+	.dish__desc {
+		color: var(--muted);
+		font-size: 0.92rem;
+		line-height: 1.45;
+	}
+
+	.dish__tags {
+		display: flex;
+		gap: 6px;
+	}
+
+	.dish__tags .pill {
+		font-size: 0.62rem;
+		padding: 3px 8px 2px;
+	}
+
+	.dish__buy {
+		grid-area: buy;
+		display: grid;
+		justify-items: end;
+		gap: 10px;
+	}
+
+	.dish__price {
+		font-size: 1.1rem;
+	}
+
+	.dish__dollar,
+	.dish__prefix {
+		font-size: 0.65em;
+		color: var(--muted);
+		vertical-align: 0.4em;
+	}
+
+	/* ----------------------------------------------------------- cartbar */
+
+	.cartbar {
+		position: fixed;
+		left: 50%;
+		bottom: max(14px, env(safe-area-inset-bottom));
+		z-index: 60;
+		display: grid;
+		grid-template-columns: auto 1fr auto;
+		align-items: center;
+		gap: 14px;
+		width: min(calc(100% - 24px), 520px);
+		padding: 8px 20px 8px 8px;
+		border-radius: 999px;
+		background: color-mix(in oklab, var(--ink) 94%, transparent);
+		-webkit-backdrop-filter: blur(12px);
+		backdrop-filter: blur(12px);
+		color: var(--paper);
+		box-shadow: 0 22px 44px -18px rgb(0 0 0 / 0.6);
+		transform: translateX(-50%);
+		animation: bar-in 0.7s var(--ease-out) both;
+		text-align: left;
+	}
+
+	@keyframes bar-in {
+		from {
+			transform: translate(-50%, 160%);
+		}
+	}
+
+	.cartbar__count {
+		display: grid;
+		place-items: center;
+		min-width: 46px;
+		height: 46px;
+		padding: 0 10px;
+		border-radius: 999px;
+		background: var(--timber-2);
+		color: var(--ink);
+		font-size: 1rem;
+	}
+
+	.cartbar__label {
+		font-weight: 600;
+	}
+
+	.cartbar__count.is-bump {
+		animation: bump 0.45s var(--ease-out);
+	}
+
+	@keyframes bump {
+		40% {
+			transform: scale(1.18) rotate(-6deg);
+		}
+	}
+
+	/* -------------------------------------------------------------- cart */
+
+	.cart {
+		position: fixed;
+		inset: auto 0 0 auto;
+		width: min(100%, 480px);
+		height: 100dvh;
+		max-width: none;
+		max-height: none;
+		margin: 0 0 0 auto;
+		padding: 0;
+		border: 0;
+		background: var(--paper);
+		color: var(--ink);
+		box-shadow: -30px 0 60px -30px rgb(0 0 0 / 0.5);
+	}
+
+	.cart[open] {
+		animation: cart-in 0.6s var(--ease-out) both;
+	}
+
+	@keyframes cart-in {
+		from {
+			clip-path: polygon(100% 0, 130% 0, 130% 100%, 115% 100%);
+		}
+		to {
+			clip-path: polygon(-15% 0, 130% 0, 130% 100%, 0 100%);
+		}
+	}
+
+	.cart::backdrop {
+		background: rgb(20 17 14 / 0.5);
+		-webkit-backdrop-filter: blur(3px);
+		backdrop-filter: blur(3px);
+	}
+
+	.cart__form {
+		display: grid;
+		grid-template-rows: auto 1fr auto;
+		height: 100%;
+	}
+
+	.cart__head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 18px 20px 14px;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.cart__head h2 {
+		font-size: var(--step-2);
+	}
+
+	.cart__scroll {
+		overflow-y: auto;
+		padding: 6px 20px 24px;
+		overscroll-behavior: contain;
+	}
+
+	.cart__lines {
+		display: grid;
+	}
+
+	.cart__lines :global(li) {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 4px 12px;
+		padding: 14px 0;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.cart__lines :global(.line__name) {
+		font-weight: 600;
+	}
+
+	.cart__lines :global(.line__price) {
+		font-family: var(--font-mono);
+		text-align: right;
+	}
+
+	.cart__lines :global(.line__ctl) {
+		grid-column: 1 / -1;
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+
+	.cart__lines :global(.line__note) {
+		flex: 1;
+		min-height: 36px;
+		padding: 6px 12px;
+		border: 0;
+		border-radius: 999px;
+		background: var(--field);
+		box-shadow: inset 0 0 0 1px var(--line);
+		font: inherit;
+		font-size: 0.86rem;
+	}
+
+	.cart__lines :global(.stepper) {
+		box-shadow: inset 0 0 0 1px var(--line);
+	}
+
+	.cart__lines :global(.stepper__btn) {
+		width: 32px;
+		height: 32px;
+	}
+
+	.cart__empty {
+		padding: 28px 0;
+	}
+
+	.cart__fields {
+		padding-top: 18px;
+	}
+
+	.cart__foot {
+		display: grid;
+		gap: 12px;
+		padding: 14px 20px max(18px, env(safe-area-inset-bottom));
+		border-top: 1px solid var(--line);
+		background: var(--paper-2);
+	}
+
+	.cart__total {
+		font-weight: 600;
+		font-size: 1.15rem;
+	}
+
+	.cart__submit {
+		min-height: 56px;
+	}
+
+	@media (max-width: 640px) {
+		.cart {
+			inset: auto 0 0 0;
+			width: 100%;
+			height: 94dvh;
+			border-radius: 24px 24px 0 0;
+		}
+
+		@keyframes cart-in {
+			from {
+				transform: translateY(100%);
+			}
+			to {
+				transform: none;
+			}
+		}
+
+		.dish :global(.dish__photo) {
+			width: 64px;
+			height: 64px;
+		}
+
+		.dish {
+			grid-template-columns: minmax(0, 1fr);
+			grid-template-areas: 'body' 'buy';
+			gap: 10px;
+		}
+
+		.dish:has(.dish__photo) {
+			grid-template-columns: auto minmax(0, 1fr);
+			grid-template-areas: 'photo body' 'photo buy';
+		}
+
+		.dish__buy {
+			grid-template-columns: 1fr auto;
+			align-items: center;
+		}
+
+		.dish__price {
+			justify-self: start;
+		}
+	}
+</style>

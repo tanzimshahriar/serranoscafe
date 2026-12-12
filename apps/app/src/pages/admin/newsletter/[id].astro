@@ -1,0 +1,217 @@
+---
+/** Write, preview, test and send one newsletter email. */
+import { count, eq } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { campaigns, subscribers } from '@serranos/db/schema';
+import { getDb } from '../../../lib/db';
+import { afterPost, fail, ok, readFlash, str, type Flash } from '../../../lib/http';
+import { audit } from '../../../lib/audit';
+import { sendCampaign, sendTest } from '../../../lib/newsletter';
+import { campaignEmail } from '../../../lib/email-templates';
+import { emailConfigured } from '../../../lib/email';
+import { when } from '../../../lib/time';
+
+const user = Astro.locals.user!;
+const db = getDb();
+const id = Astro.params.id ?? '';
+let [c] = await db.select().from(campaigns).where(eq(campaigns.id, id));
+if (!c) return new Response('Not found', { status: 404 });
+let flash: Flash | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 20);
+
+	if (c.status === 'draft' && ['save', 'test', 'send'].includes(intent)) {
+		const subject = str(fd, 'subject', 120);
+		const body = str(fd, 'body', 20_000);
+		if (!subject || !body) flash = fail('An email needs a subject and a message.');
+		else [c] = await db.update(campaigns).set({ subject, body, preheader: str(fd, 'preheader', 140) || null }).where(eq(campaigns.id, id)).returning();
+	}
+
+	if (!flash) {
+		try {
+			if (intent === 'save') flash = ok('Draft saved.');
+			else if (intent === 'test') {
+				await sendTest(id, user.email);
+				flash = ok(`Test sent to ${user.email}.`);
+			} else if (intent === 'send' || intent === 'resume') {
+				if (!emailConfigured()) flash = fail('Email isn’t connected (RESEND_API_KEY).');
+				else {
+					if (c.status === 'draft') await audit(user, 'newsletter.send', 'campaign', id, { subject: c.subject });
+					c = await sendCampaign(id);
+					flash =
+						c.status === 'sent'
+							? ok(`Sent to ${c.sentCount} subscriber${c.sentCount === 1 ? '' : 's'}.${c.failedCount ? ` ${c.failedCount} failed.` : ''}`)
+							: ok(`Sent ${c.sentCount} of ${c.recipientCount} so far. Press “Keep sending” to finish.`);
+				}
+			} else if (intent === 'delete' && c.status === 'draft') {
+				await db.delete(campaigns).where(eq(campaigns.id, id));
+				const res = afterPost(Astro, ok('Draft deleted.'), '/admin/newsletter');
+				if (res) return res;
+			} else if (intent === 'duplicate') {
+				const [copy] = await db.insert(campaigns).values({ subject: c.subject, preheader: c.preheader, body: c.body, createdById: user.id }).returning();
+				const res = afterPost(Astro, ok('Copied into a new draft.'), `/admin/newsletter/${copy.id}`);
+				if (res) return res;
+			}
+		} catch (err) {
+			console.error('campaign action failed', err);
+			flash = fail(err instanceof Error ? err.message.slice(0, 160) : 'Sending failed.');
+		}
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+	[c] = await db.select().from(campaigns).where(eq(campaigns.id, id));
+}
+
+const [{ n: audience }] = await db.select({ n: count() }).from(subscribers).where(eq(subscribers.status, 'subscribed'));
+const preview = campaignEmail({ subject: c.subject, preheader: c.preheader, body: c.body, unsubscribeUrl: '#' }).html;
+const draft = c.status === 'draft';
+---
+
+<Admin title={draft ? 'Write an email' : c.subject} eyebrow={draft ? 'Newsletter · draft' : `Newsletter · ${c.status}`} flash={flash}>
+	<a slot="actions" class="btn btn--sm btn--ghost" href="/admin/newsletter"><Icon name="arrow-left" /> Newsletter</a>
+
+	<div class="compose" id="compose" data-region>
+		{
+			draft ? (
+				<form method="post" data-enhance class="card stack compose__form" data-compose>
+					<label class="field">
+						<span>Subject</span>
+						<input name="subject" value={c.subject} required maxlength="120" />
+					</label>
+					<label class="field">
+						<span>Preview line</span>
+						<input name="preheader" value={c.preheader ?? ''} maxlength="140" placeholder="Shown next to the subject in the inbox" />
+					</label>
+					<label class="field">
+						<span>Message</span>
+						<textarea name="body" rows="16" required maxlength="20000">{c.body}</textarea>
+						<small>
+							Blank line = new paragraph. <code># Heading</code> for a heading. A line with just a link, or <code>[Book a table](https://…)</code>, becomes a button. Every email gets an unsubscribe link automatically.
+						</small>
+					</label>
+					<div class="cluster compose__actions">
+						<button class="btn btn--sm btn--ghost" type="submit" name="intent" value="save">Save draft</button>
+						<button class="btn btn--sm btn--ghost" type="submit" name="intent" value="test"><Icon name="mail" /> Send me a test</button>
+						<button
+							class="btn btn--sm"
+							type="submit"
+							name="intent"
+							value="send"
+							disabled={audience === 0}
+							data-confirm={`Send “${c.subject}” to ${audience} subscriber${audience === 1 ? '' : 's'} now? This can’t be undone.`}
+						>
+							Send to {audience} subscriber{audience === 1 ? '' : 's'} <Icon name="arrow" />
+						</button>
+						<button class="icon-btn" type="submit" name="intent" value="delete" formnovalidate aria-label="Delete draft" data-confirm="Delete this draft?"><Icon name="trash" /></button>
+					</div>
+				</form>
+			) : (
+				<div class="card stack compose__form">
+					<dl class="facts">
+						<dt>Status</dt><dd><span class:list={['pill', c.status === 'sent' ? 'pill--ok' : 'pill--warn']}>{c.status}</span></dd>
+						<dt>Delivered</dt><dd class="num">{c.sentCount} of {c.recipientCount}{c.failedCount > 0 && ` · ${c.failedCount} failed`}</dd>
+						{c.sentAt && (<><dt>Finished</dt><dd>{when(c.sentAt)}</dd></>)}
+					</dl>
+					{c.recipientCount > 0 && (
+						<div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax={c.recipientCount} aria-valuenow={c.sentCount + c.failedCount}>
+							<span style={`width:${Math.round(((c.sentCount + c.failedCount) / c.recipientCount) * 100)}%`} />
+						</div>
+					)}
+					<form method="post" data-enhance class="cluster">
+						{c.status === 'sending' && <button class="btn btn--sm" type="submit" name="intent" value="resume">Keep sending <Icon name="arrow" /></button>}
+						<button class="btn btn--sm btn--ghost" type="submit" name="intent" value="duplicate">Use as a new draft</button>
+					</form>
+				</div>
+			)
+		}
+		<div class="compose__preview">
+			<p class="label">Preview {draft && '(save to update)'}</p>
+			<iframe title="Email preview" srcdoc={preview} sandbox="" loading="lazy"></iframe>
+		</div>
+	</div>
+</Admin>
+
+<style>
+	.compose {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		gap: 20px;
+		align-items: start;
+	}
+
+	.compose__actions .btn:last-of-type {
+		margin-left: auto;
+	}
+
+	.compose textarea {
+		font-family: var(--font-mono);
+		font-size: 0.92rem;
+	}
+
+	.compose code {
+		font-family: var(--font-mono);
+		background: var(--paper-2);
+		padding: 1px 5px;
+		border-radius: 5px;
+	}
+
+	.compose__preview {
+		position: sticky;
+		top: 110px;
+		display: grid;
+		gap: 8px;
+	}
+
+	.compose__preview iframe {
+		width: 100%;
+		height: 72vh;
+		border: 0;
+		border-radius: var(--r-lg);
+		background: #ebe3d6;
+		box-shadow: inset 0 0 0 1px var(--line);
+	}
+
+	.facts {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 10px 18px;
+	}
+
+	.facts dt {
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+
+	.facts dd {
+		margin: 0;
+	}
+
+	.progress {
+		height: 8px;
+		border-radius: 999px;
+		background: var(--paper-3);
+		overflow: hidden;
+	}
+
+	.progress span {
+		display: block;
+		height: 100%;
+		background: var(--ink);
+	}
+
+	@media (max-width: 1000px) {
+		.compose {
+			grid-template-columns: 1fr;
+		}
+
+		.compose__preview {
+			position: static;
+		}
+	}
+</style>

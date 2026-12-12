@@ -1,0 +1,54 @@
+---
+/** Unsubscribe link in every newsletter. One button, no sign-in. */
+import Shop from '../layouts/Shop.astro';
+import AuthCard from '../components/AuthCard.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { PUBLIC_SITE_URL } from 'astro:env/server';
+import { eq } from 'drizzle-orm';
+import { subscribers } from '@serranos/db/schema';
+import { getDb } from '../lib/db';
+import { requestSubscription, unsubscribe } from '../lib/newsletter';
+import { throttle } from '../lib/throttle';
+
+Astro.response.headers.set('cache-control', 'no-store');
+Astro.response.headers.set('referrer-policy', 'no-referrer');
+const token = Astro.url.searchParams.get('t') ?? '';
+let state: 'ask' | 'done' | 'back' | 'bad' = token && token.length <= 64 ? 'ask' : 'bad';
+
+if (Astro.request.method === 'POST' && state === 'ask') {
+	const fd = await Astro.request.formData();
+	if (fd.get('intent') === 'resubscribe') {
+		const [row] = await getDb().select().from(subscribers).where(eq(subscribers.token, token));
+		if (row && (await throttle('resubscribe', token, 3, 3600))) {
+			await requestSubscription({ email: row.email, name: row.name, source: row.source }).catch(() => {});
+		}
+		state = row ? 'back' : 'bad';
+	} else {
+		state = (await unsubscribe(token)) ? 'done' : 'bad';
+	}
+}
+---
+
+<Shop title="Unsubscribe · Serranos">
+	{
+		state === 'done' ? (
+			<AuthCard eyebrow="Newsletter" title="You’re unsubscribed." lede="You won’t get any more newsletters from us. Sorry to see you go.">
+				<form method="post">
+					<input type="hidden" name="intent" value="resubscribe" />
+					<button class="btn btn--block btn--ghost" type="submit">That was a mistake, keep me on</button>
+				</form>
+				<a class="btn btn--block" href={PUBLIC_SITE_URL}>Back to Serranos <Icon name="arrow" /></a>
+			</AuthCard>
+		) : state === 'back' ? (
+			<AuthCard eyebrow="Newsletter" title="Check your inbox." lede="We’ve sent a link to confirm. Tap it and you’re back on the list." />
+		) : state === 'ask' ? (
+			<AuthCard eyebrow="Newsletter" title="Unsubscribe?" lede="You’ll stop getting our newsletter. Order emails and receipts aren’t affected.">
+				<form method="post">
+					<button class="btn btn--block" type="submit">Unsubscribe me</button>
+				</form>
+			</AuthCard>
+		) : (
+			<AuthCard eyebrow="Newsletter" title="That link’s not working." lede="It may be cut short. Reply to any of our emails and we’ll take you off the list by hand." />
+		)
+	}
+</Shop>

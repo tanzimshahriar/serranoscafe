@@ -1,0 +1,372 @@
+---
+/** Staff take an order at the counter or by phone. Same pricing rules as customer orders. */
+import { asc, eq } from 'drizzle-orm';
+import Admin from '../../../layouts/Admin.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { diningTables } from '@serranos/db/schema';
+import { formatCents } from '@serranos/db/money';
+import { getDb } from '../../../lib/db';
+import { loadMenu } from '../../../lib/menu';
+import { afterPost, fail, ok, readFlash, str, type Flash } from '../../../lib/http';
+import { createOrder, MAX_QTY, priceCart, type CartLine } from '../../../lib/orders';
+import { audit } from '../../../lib/audit';
+
+const user = Astro.locals.user!;
+let flash: Flash | null = readFlash(Astro.url);
+const db = getDb();
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const cart: CartLine[] = [];
+	for (const [key, value] of fd) {
+		const m = key.match(/^qty\[([0-9a-f-]{36})\]$/);
+		const qty = Number(value);
+		if (m && Number.isInteger(qty) && qty > 0) cart.push({ id: m[1], qty: Math.min(qty, MAX_QTY), note: str(fd, `note[${m[1]}]`, 140) || undefined });
+	}
+	const type = str(fd, 'type', 10) === 'pickup' ? 'pickup' : 'dine_in';
+	const tableId = str(fd, 'table', 40);
+	const payment = str(fd, 'payment', 10);
+	const [table] = type === 'dine_in' && tableId ? await db.select().from(diningTables).where(eq(diningTables.id, tableId)) : [];
+	const name = str(fd, 'name', 60) || (table ? `Table ${table.label}` : '');
+
+	if (type === 'dine_in' && !table) flash = fail('Pick a table, or switch to pickup.');
+	else if (!name) flash = fail('Add a name for the pickup order.');
+	else if (!cart.length) flash = fail('Add at least one item.');
+	else {
+		const priced = await priceCart(cart);
+		if (!priced.ok) flash = fail(priced.error);
+		else {
+			const paid = payment === 'cash' || payment === 'card';
+			const order = await createOrder({
+				type,
+				source: 'staff',
+				paymentMethod: paid ? (payment as 'cash' | 'card') : 'counter',
+				paid,
+				table: table ? { id: table.id, label: table.label } : null,
+				customerName: name,
+				customerPhone: str(fd, 'phone', 20) || null,
+				notes: str(fd, 'notes', 500) || null,
+				createdById: user.id,
+				lines: priced.lines,
+				subtotalCents: priced.subtotalCents,
+			});
+			await audit(user, 'order.create', 'order', order.id, { number: order.number, totalCents: order.totalCents, payment });
+			const res = afterPost(Astro, ok(`Order #${order.number} sent to the board.`), '/admin');
+			if (res) return res;
+		}
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const [menu, tables] = await Promise.all([
+	loadMenu(),
+	db.select().from(diningTables).where(eq(diningTables.active, true)).orderBy(asc(diningTables.sortOrder), asc(diningTables.label)),
+]);
+const preselect = Astro.url.searchParams.get('table');
+---
+
+<Admin title="New order" eyebrow="Counter & phone" flash={flash}>
+	<form method="post" class="neworder" data-new-order>
+		<div class="neworder__menu stack">
+			<label class="field neworder__search">
+				<span>Find an item</span>
+				<input type="search" placeholder="Type to filter… (e.g. benny)" data-filter autocomplete="off" />
+			</label>
+			{
+				menu.map((section) => (
+					<section class="card neworder__section" data-section>
+						<h2>{section.title}</h2>
+						<ul class="picks">
+							{section.items.map((item) => (
+								<li class="pick" data-pick data-name={item.name.toLowerCase()} data-price={item.priceCents} data-off={String(!item.available)}>
+									<span class="pick__name">
+										{item.name}
+										{!item.available && <span class="pill pill--danger">Sold out</span>}
+									</span>
+									<span class="num pick__price">${formatCents(item.priceCents)}</span>
+									<div class="stepper" data-stepper>
+										<button type="button" class="stepper__btn" data-step="-1" aria-label={`One less ${item.name}`} disabled={!item.available}>
+											<Icon name="minus" />
+										</button>
+										<input
+											class="num stepper__input"
+											type="number"
+											name={`qty[${item.id}]`}
+											min="0"
+											max={MAX_QTY}
+											value="0"
+											inputmode="numeric"
+											aria-label={`${item.name} quantity`}
+											disabled={!item.available}
+										/>
+										<button type="button" class="stepper__btn stepper__btn--add" data-step="1" aria-label={`Add ${item.name}`} disabled={!item.available}>
+											<Icon name="plus" />
+										</button>
+									</div>
+									<input class="pick__note input" name={`note[${item.id}]`} placeholder="Note (no onion…)" maxlength="140" hidden />
+								</li>
+							))}
+						</ul>
+					</section>
+				))
+			}
+		</div>
+
+		<aside class="neworder__side">
+			<div class="card stack">
+				<fieldset class="field">
+					<legend>Order type</legend>
+					<div class="stack" style="--gap:8px">
+						<label class="choice">
+							<input type="radio" name="type" value="dine_in" checked={tables.length > 0} disabled={tables.length === 0} />
+							<strong>Dine in</strong>
+							<small>{tables.length ? 'Goes to a table' : 'Add tables first'}</small>
+						</label>
+						<label class="choice">
+							<input type="radio" name="type" value="pickup" checked={tables.length === 0} />
+							<strong>Pickup / takeaway</strong>
+							<small>Collected at the counter</small>
+						</label>
+					</div>
+				</fieldset>
+				{
+					tables.length > 0 && (
+						<label class="field" data-when="dine_in">
+							<span>Table</span>
+							<select name="table">
+								<option value="">Choose…</option>
+								{tables.map((t) => (
+									<option value={t.id} selected={preselect === t.id}>
+										Table {t.label}
+									</option>
+								))}
+							</select>
+						</label>
+					)
+				}
+				<label class="field">
+					<span>Name</span>
+					<input name="name" maxlength="60" placeholder="Optional for tables" />
+				</label>
+				<label class="field">
+					<span>Phone</span>
+					<input name="phone" type="tel" maxlength="20" />
+				</label>
+				<label class="field">
+					<span>Notes for the kitchen</span>
+					<textarea name="notes" maxlength="500" rows="2"></textarea>
+				</label>
+				<fieldset class="field">
+					<legend>Payment</legend>
+					<div class="stack" style="--gap:8px">
+						<label class="choice">
+							<input type="radio" name="payment" value="unpaid" checked />
+							<strong>Pay later</strong>
+							<small>Shows as unpaid on the board</small>
+						</label>
+						<label class="choice">
+							<input type="radio" name="payment" value="card" />
+							<strong>Paid by card</strong>
+							<small>EFTPOS at the counter</small>
+						</label>
+						<label class="choice">
+							<input type="radio" name="payment" value="cash" />
+							<strong>Paid in cash</strong>
+						</label>
+					</div>
+				</fieldset>
+				<div class="spread neworder__total">
+					<span><span class="num" data-count>0</span> items</span>
+					<strong class="num" data-total>$0.00</strong>
+				</div>
+				<button class="btn btn--block" type="submit">Send to the board <Icon name="arrow" /></button>
+			</div>
+		</aside>
+	</form>
+</Admin>
+
+<script>
+	const form = document.querySelector<HTMLFormElement>('[data-new-order]');
+	if (form) {
+		const money = new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' });
+		const picks = [...form.querySelectorAll<HTMLElement>('[data-pick]')];
+		const update = () => {
+			let total = 0;
+			let n = 0;
+			for (const pick of picks) {
+				const input = pick.querySelector<HTMLInputElement>('input[type=number]')!;
+				const q = Math.max(0, Math.min(30, Math.floor(Number(input.value) || 0)));
+				total += q * Number(pick.dataset.price);
+				n += q;
+				pick.dataset.active = String(q > 0);
+				pick.querySelector<HTMLInputElement>('.pick__note')!.hidden = q === 0;
+			}
+			form.querySelector('[data-total]')!.textContent = money.format(total / 100);
+			form.querySelector('[data-count]')!.textContent = String(n);
+		};
+		form.addEventListener('click', (e) => {
+			const btn = (e.target as Element).closest<HTMLButtonElement>('[data-step]');
+			if (!btn) return;
+			const input = btn.closest('[data-stepper]')!.querySelector<HTMLInputElement>('input')!;
+			input.value = String(Math.max(0, Math.min(30, (Number(input.value) || 0) + Number(btn.dataset.step))));
+			update();
+		});
+		form.addEventListener('input', update);
+
+		const filter = form.querySelector<HTMLInputElement>('[data-filter]')!;
+		filter.addEventListener('input', () => {
+			const q = filter.value.trim().toLowerCase();
+			for (const pick of picks) pick.hidden = Boolean(q) && !pick.dataset.name!.includes(q) && pick.dataset.active !== 'true';
+			for (const section of form.querySelectorAll<HTMLElement>('[data-section]')) {
+				section.hidden = ![...section.querySelectorAll<HTMLElement>('[data-pick]')].some((p) => !p.hidden);
+			}
+		});
+
+		const syncType = () => {
+			const type = (form.elements.namedItem('type') as RadioNodeList).value;
+			for (const el of form.querySelectorAll<HTMLElement>('[data-when]')) el.hidden = el.dataset.when !== type;
+		};
+		form.addEventListener('change', syncType);
+		syncType();
+		update();
+	}
+</script>
+
+<style>
+	.neworder {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) 360px;
+		gap: 20px;
+		align-items: start;
+	}
+
+	.neworder__side {
+		position: sticky;
+		top: 110px;
+	}
+
+	.neworder__search {
+		position: sticky;
+		top: 98px;
+		z-index: 5;
+		padding: 10px;
+		margin: -10px;
+		background: var(--paper-2);
+		border-radius: var(--r);
+	}
+
+	.neworder__section h2 {
+		margin-bottom: 8px;
+	}
+
+	.picks {
+		display: grid;
+	}
+
+	.pick {
+		display: grid;
+		grid-template-columns: 1fr auto auto;
+		align-items: center;
+		gap: 8px 16px;
+		padding: 10px 0;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.pick:last-child {
+		border-bottom: 0;
+	}
+
+	.pick[data-off='true'] {
+		opacity: 0.5;
+	}
+
+	.pick[data-active='true'] .pick__name {
+		font-weight: 600;
+	}
+
+	.pick__name {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	.pick__price {
+		color: var(--muted);
+	}
+
+	.pick__note {
+		grid-column: 1 / -1;
+		min-height: 38px !important;
+		padding: 8px 12px !important;
+	}
+
+	.stepper {
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+		padding: 3px;
+		border-radius: 999px;
+		box-shadow: inset 0 0 0 1px var(--line);
+	}
+
+	.pick[data-active='true'] .stepper {
+		background: var(--ink);
+		color: var(--paper);
+		box-shadow: none;
+	}
+
+	.stepper__btn {
+		display: grid;
+		place-items: center;
+		width: 36px;
+		height: 36px;
+		border-radius: 50%;
+	}
+
+	.stepper__btn:hover:not(:disabled) {
+		background: var(--timber-2);
+		color: var(--ink);
+	}
+
+	.stepper__btn:disabled {
+		opacity: 0.35;
+		cursor: not-allowed;
+	}
+
+	.stepper__btn :global(.btn__icon) {
+		width: 16px;
+		height: 16px;
+	}
+
+	.stepper__input {
+		width: 2.6em;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font-size: 1rem;
+		text-align: center;
+		-moz-appearance: textfield;
+	}
+
+	.stepper__input::-webkit-inner-spin-button,
+	.stepper__input::-webkit-outer-spin-button {
+		-webkit-appearance: none;
+	}
+
+	.neworder__total {
+		padding-top: 12px;
+		border-top: 1px solid var(--line);
+		font-size: 1.1rem;
+	}
+
+	@media (max-width: 1000px) {
+		.neworder {
+			grid-template-columns: 1fr;
+		}
+
+		.neworder__side {
+			position: static;
+		}
+	}
+</style>

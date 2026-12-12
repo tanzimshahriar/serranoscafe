@@ -1,0 +1,77 @@
+---
+interface Props {
+	eyebrow: string;
+	title: string;
+	lede?: string;
+}
+const { eyebrow, title, lede } = Astro.props;
+---
+
+<section class="auth">
+	<div class="auth__card">
+		<p class="label auth__eyebrow">{eyebrow}</p>
+		<h1 class="auth__title">{title}</h1>
+		{lede && <p class="muted auth__lede">{lede}</p>}
+		<slot />
+	</div>
+	<div class="auth__foot"><slot name="foot" /></div>
+</section>
+
+<style>
+	.auth {
+		display: grid;
+		justify-items: center;
+		gap: 18px;
+		padding: clamp(32px, 8vw, 96px) var(--gutter) 80px;
+	}
+
+	.auth__card {
+		position: relative;
+		width: min(100%, 440px);
+		display: grid;
+		gap: 18px;
+		padding: clamp(24px, 5vw, 40px);
+		border-radius: var(--r-lg);
+		background: var(--paper);
+		box-shadow: inset 0 0 0 1px var(--line), var(--shadow);
+		overflow: hidden;
+	}
+
+	/* The logo's slash, cut across the card's corner. */
+	.auth__card::before {
+		content: '';
+		position: absolute;
+		top: -30px;
+		right: 46px;
+		width: 2px;
+		height: 120px;
+		background: var(--timber);
+		transform: rotate(var(--slash));
+	}
+
+	.auth__eyebrow {
+		color: var(--timber-text);
+	}
+
+	.auth__title {
+		font-size: clamp(2.2rem, 1.6rem + 2.6vw, 3.2rem);
+		line-height: 0.92;
+		letter-spacing: -0.04em;
+		margin-top: -8px;
+	}
+
+	.auth__lede {
+		margin-top: -6px;
+	}
+
+	.auth__foot {
+		font-size: 0.92rem;
+		color: var(--muted);
+		text-align: center;
+	}
+
+	.auth__foot :global(a) {
+		color: var(--ink);
+		font-weight: 600;
+	}
+</style>

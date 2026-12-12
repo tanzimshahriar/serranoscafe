@@ -1,0 +1,219 @@
+---
+import { desc, eq } from 'drizzle-orm';
+import Shop from '../../layouts/Shop.astro';
+import Flash from '../../components/Flash.astro';
+import Icon from '@serranos/brand/Icon.astro';
+import { orders, subscribers } from '@serranos/db/schema';
+import { formatMoney } from '@serranos/db/money';
+import { getDb } from '../../lib/db';
+import { auth, forwardCookies, isStaff } from '../../lib/auth';
+import { afterPost, fail, ok, readFlash, str, type Flash as FlashT } from '../../lib/http';
+import { requestSubscription, unsubscribe } from '../../lib/newsletter';
+import { STATUS_LABEL } from '../../lib/orders';
+import { when } from '../../lib/time';
+
+const user = Astro.locals.user;
+if (!user) return Astro.redirect('/login?next=/account', 303);
+const db = getDb();
+
+let flash: FlashT | null = readFlash(Astro.url);
+
+if (Astro.request.method === 'POST') {
+	const fd = await Astro.request.formData();
+	const intent = str(fd, 'intent', 30);
+
+	if (intent === 'subscribe') {
+		await requestSubscription({ email: user.email, name: user.name, source: 'account', userId: user.id });
+		flash = ok('Check your inbox: tap the link in our email to confirm.');
+	} else if (intent === 'unsubscribe') {
+		const [sub] = await db.select().from(subscribers).where(eq(subscribers.email, user.email));
+		if (sub) await unsubscribe(sub.token);
+		flash = ok('You’re off the list. No more newsletters.');
+	} else if (intent === 'password') {
+		const current = str(fd, 'current', 128);
+		const next = str(fd, 'next', 128);
+		if (next.length < 10) flash = fail('Use at least 10 characters for the new password.');
+		else {
+			try {
+				const { headers } = await auth.api.changePassword({
+					body: { currentPassword: current, newPassword: next, revokeOtherSessions: true },
+					headers: Astro.request.headers,
+					returnHeaders: true,
+				});
+				// Changing the password rotates the session cookie, so this always redirects with the new one.
+				const flashParam = encodeURIComponent('ok:Password changed. Other devices have been signed out.');
+				const out = new Response(null, Astro.redirect(`/account?flash=${flashParam}`, 303));
+				forwardCookies(headers, out.headers);
+				return out;
+			} catch {
+				flash = fail('Your current password isn’t right.');
+			}
+		}
+	}
+	const res = afterPost(Astro, flash);
+	if (res) return res;
+}
+
+const [history, [sub]] = await Promise.all([
+	db.select().from(orders).where(eq(orders.userId, user.id)).orderBy(desc(orders.createdAt)).limit(20),
+	db.select({ status: subscribers.status }).from(subscribers).where(eq(subscribers.email, user.email)),
+]);
+const subStatus = sub?.status ?? null;
+---
+
+<Shop title="Your account · Serranos">
+	<div class="account">
+		<header class="account__head">
+			<p class="label account__eyebrow">Your account</p>
+			<h1 class="title">Hi, {user.name.split(' ')[0]}<span class="slash-glyph" aria-hidden="true"></span></h1>
+			<p class="muted">{user.email}</p>
+			<div class="cluster">
+				<a class="btn btn--sm" href="/">Order now <Icon name="arrow" /></a>
+				{isStaff(user) && <a class="btn btn--sm btn--timber" href="/admin">Open back office <Icon name="board" /></a>}
+				<form method="post" action="/logout"><button class="btn btn--sm btn--ghost" type="submit">Sign out</button></form>
+			</div>
+		</header>
+
+		<div class="account__grid">
+			<section class="card stack" aria-labelledby="orders-h">
+				<h2 id="orders-h">Your orders</h2>
+				{
+					history.length === 0 ? (
+						<p class="muted">No orders yet. When you order signed in, they’ll show up here.</p>
+					) : (
+						<ul class="orders">
+							{history.map((o) => (
+								<li>
+									<a href={`/order/${o.id}`} class="orders__row">
+										<span class="num orders__no">#{o.number}</span>
+										<span>
+											<strong>{o.type === 'dine_in' ? `Table ${o.tableLabel}` : 'Pickup'}</strong>
+											<span class="muted small"> · {when(o.createdAt)}</span>
+										</span>
+										<span class="pill pill--line">{STATUS_LABEL[o.status]}</span>
+										<span class="num">{formatMoney(o.totalCents)}</span>
+									</a>
+								</li>
+							))}
+						</ul>
+					)
+				}
+			</section>
+
+			<div class="stack">
+				<section class="card stack" id="newsletter" data-region aria-labelledby="news-h">
+					<h2 id="news-h">Newsletter</h2>
+					{
+						subStatus === 'subscribed' ? (
+							<>
+								<p class="muted">You get our news, new dishes and specials now and then.</p>
+								<form method="post" data-enhance>
+									<input type="hidden" name="intent" value="unsubscribe" />
+									<button class="btn btn--sm btn--ghost" type="submit">Unsubscribe</button>
+								</form>
+							</>
+						) : (
+							<>
+								<p class="muted">
+									{subStatus === 'pending'
+										? 'Almost there: confirm from the email we sent you. Lost it? Send it again.'
+										: 'New dishes and specials, now and then. Never more than a couple a month.'}
+								</p>
+								<form method="post" data-enhance>
+									<input type="hidden" name="intent" value="subscribe" />
+									<button class="btn btn--sm" type="submit">
+										<Icon name="mail" /> {subStatus === 'pending' ? 'Resend confirmation' : 'Sign me up'}
+									</button>
+								</form>
+							</>
+						)
+					}
+				</section>
+
+				<section class="card stack" aria-labelledby="pw-h">
+					<h2 id="pw-h">Password</h2>
+					<form method="post" class="stack">
+						<input type="hidden" name="intent" value="password" />
+						<label class="field">
+							<span>Current password</span>
+							<input type="password" name="current" autocomplete="current-password" required maxlength="128" />
+						</label>
+						<label class="field">
+							<span>New password</span>
+							<input type="password" name="next" autocomplete="new-password" required minlength="10" maxlength="128" />
+						</label>
+						<button class="btn btn--sm" type="submit">Change password</button>
+					</form>
+				</section>
+			</div>
+		</div>
+	</div>
+	<div id="flash" data-region><Flash flash={flash} /></div>
+</Shop>
+
+<style>
+	.account {
+		max-width: 1180px;
+		margin-inline: auto;
+		padding: clamp(28px, 5vw, 64px) var(--gutter) 96px;
+		display: grid;
+		gap: clamp(28px, 4vw, 48px);
+	}
+
+	.account__head {
+		display: grid;
+		gap: 12px;
+	}
+
+	.account__eyebrow {
+		color: var(--timber-text);
+	}
+
+	.account__grid {
+		display: grid;
+		grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+		gap: 20px;
+		align-items: start;
+	}
+
+	.orders {
+		display: grid;
+		border-top: 1px solid var(--line);
+	}
+
+	.orders__row {
+		display: grid;
+		grid-template-columns: 3.4rem 1fr auto auto;
+		align-items: center;
+		gap: 12px;
+		padding: 14px 0;
+		border-bottom: 1px solid var(--line);
+		transition: padding 0.4s var(--ease-out);
+	}
+
+	.orders__row:hover {
+		padding-left: 8px;
+	}
+
+	.orders__no {
+		color: var(--timber-text);
+	}
+
+	.orders strong {
+		font-weight: 600;
+	}
+
+	@media (max-width: 820px) {
+		.account__grid {
+			grid-template-columns: 1fr;
+		}
+
+		.orders__row {
+			grid-template-columns: 3rem 1fr auto;
+		}
+
+		.orders__row .pill {
+			display: none;
+		}
+	}
+</style>

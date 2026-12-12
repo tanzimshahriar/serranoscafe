@@ -1,0 +1,24 @@
+---
+import { Image } from 'astro:assets';
+import { photos } from '@serranos/brand/photos';
+
+interface Props {
+	item: { imageUrl: string | null; photoKey: string | null; imageFocus: string | null };
+	size: number;
+	class?: string;
+	loading?: 'lazy' | 'eager';
+}
+
+const { item, size, class: className, loading = 'lazy' } = Astro.props;
+const bundled = item.photoKey ? photos[item.photoKey as keyof typeof photos] : undefined;
+const focus = item.imageFocus ?? bundled?.focus;
+const style = focus ? `object-position:${focus}` : undefined;
+---
+
+{
+	item.imageUrl ? (
+		<Image src={item.imageUrl} alt="" width={size} height={size} class={className} style={style} loading={loading} decoding="async" />
+	) : bundled ? (
+		<Image src={bundled.src} alt="" width={size} height={size} fit="cover" class={className} style={style} loading={loading} decoding="async" />
+	) : null
+}
