@@ -17,6 +17,7 @@ import {
 	type PaymentMethod,
 } from '@serranos/db/schema';
 import { CURRENCY } from '@serranos/db/money';
+import { optionsLabel, resolveOptions, type ChosenOption } from '@serranos/db/options';
 import { PUBLIC_APP_URL } from 'astro:env/server';
 import { audit } from './audit';
 import { getDb } from './db';
@@ -24,22 +25,31 @@ import { serviceDate } from './time';
 import { getStripe } from './stripe';
 import { sendEmail } from './email';
 import { orderEmail } from './email-templates';
-import { getSetting } from './settings';
+import { getSetting, pickupEstimate } from './settings';
 import { discountWrites, settleQuietly, type Discount } from './rewards';
 import type { BatchItem } from 'drizzle-orm/batch';
 
 export const MAX_LINES = 40;
 export const MAX_QTY = 30;
 
+/** A tip of `percent` on `cents`, to the nearest cent. The cart shows the same sum. */
+export const tipFor = (cents: number, percent: number) => Math.round((cents * percent) / 100);
+
 export interface CartLine {
 	id: string;
 	qty: number;
 	note?: string;
+	/** Option keys (`milk.oat`). Missing `one` choices get their default. */
+	opts?: string[];
 }
 
 export interface PricedLine {
 	menuItemId: string;
 	name: string;
+	/** The item's own price, before options. A free-item reward gives this much off. */
+	basePriceCents: number;
+	options: ChosenOption[] | null;
+	/** Base price plus options. */
 	unitPriceCents: number;
 	quantity: number;
 	note: string | null;
@@ -48,9 +58,9 @@ export interface PricedLine {
 
 export type PriceResult =
 	| { ok: true; lines: PricedLine[]; subtotalCents: number }
-	| { ok: false; error: string; unavailable?: string[] };
+	| { ok: false; error: string; unavailable?: string[]; /** An item whose options need picking again. */ options?: string };
 
-/** Prices a cart against the live menu. Rejects unknown, hidden and sold-out items. */
+/** Prices a cart against the live menu. Rejects unknown, hidden and sold-out items and options. */
 export async function priceCart(cart: CartLine[]): Promise<PriceResult> {
 	if (!cart.length) return { ok: false, error: 'Your order is empty.' };
 	if (cart.length > MAX_LINES) return { ok: false, error: 'That is a very big order. Please ask at the counter.' };
@@ -71,14 +81,19 @@ export async function priceCart(cart: CartLine[]): Promise<PriceResult> {
 			unavailable.push(item.name);
 			continue;
 		}
+		const opts = resolveOptions(item.name, item.options, line.opts);
+		if (!opts.ok) return { ok: false, error: opts.error, options: line.id };
 		const quantity = Math.min(MAX_QTY, Math.max(1, Math.floor(line.qty)));
+		const unitPriceCents = item.priceCents + opts.extraCents;
 		lines.push({
 			menuItemId: item.id,
 			name: item.name,
-			unitPriceCents: item.priceCents,
+			basePriceCents: item.priceCents,
+			options: opts.chosen.length ? opts.chosen : null,
+			unitPriceCents,
 			quantity,
 			note: line.note?.trim().slice(0, 140) || null,
-			lineTotalCents: item.priceCents * quantity,
+			lineTotalCents: unitPriceCents * quantity,
 		});
 	}
 	if (unavailable.length) {
@@ -153,6 +168,8 @@ export interface NewOrder {
 	subtotalCents: number;
 	/** From `quoteDiscount`. Its code use and points are taken in the same batch as the order. */
 	discount?: Discount | null;
+	/** Card payments only. Worked out by checkout with `tipFor`. */
+	tipCents?: number;
 }
 
 export async function createOrder(input: NewOrder): Promise<Order> {
@@ -163,6 +180,7 @@ export async function createOrder(input: NewOrder): Promise<Order> {
 	const now = new Date();
 	const awaitingStripe = input.paymentMethod === 'stripe';
 	const discountCents = Math.min(input.discount?.cents ?? 0, input.subtotalCents);
+	const tipCents = Math.max(0, Math.floor(input.tipCents ?? 0));
 
 	const [[order]] = (await db.batch([
 		db
@@ -191,10 +209,22 @@ export async function createOrder(input: NewOrder): Promise<Order> {
 				discountLabel: input.discount?.label ?? null,
 				offerId: input.discount?.offerId ?? null,
 				rewardId: input.discount?.rewardId ?? null,
-				totalCents: input.subtotalCents - discountCents,
+				tipCents,
+				totalCents: input.subtotalCents - discountCents + tipCents,
 			})
 			.returning(),
-		db.insert(orderItems).values(input.lines.map((l) => ({ ...l, orderId: id }))),
+		db.insert(orderItems).values(
+			input.lines.map((l) => ({
+				orderId: id,
+				menuItemId: l.menuItemId,
+				name: l.name,
+				options: l.options,
+				unitPriceCents: l.unitPriceCents,
+				quantity: l.quantity,
+				note: l.note,
+				lineTotalCents: l.lineTotalCents,
+			})),
+		),
 		// Refused by the database if the points or the code use aren't there any more: then no order.
 		...discountWrites(input.discount, id, input.userId ?? null),
 	] as [BatchItem<'sqlite'>, ...BatchItem<'sqlite'>[]])) as [Order[], ...unknown[]];
@@ -212,12 +242,25 @@ export async function getOrder(id: string): Promise<{ order: Order; items: Order
 	return order ? { order, items } : null;
 }
 
+/** The items of several orders at once, by order id: for "Order again" in order lists. */
+export async function itemsByOrder(ids: string[]) {
+	const out: Record<string, Pick<OrderItem, 'menuItemId' | 'name' | 'quantity' | 'note' | 'options'>[]> = {};
+	if (!ids.length) return out;
+	const rows = await getDb()
+		.select({ orderId: orderItems.orderId, menuItemId: orderItems.menuItemId, name: orderItems.name, quantity: orderItems.quantity, note: orderItems.note, options: orderItems.options })
+		.from(orderItems)
+		.where(inArray(orderItems.orderId, ids))
+		.orderBy(asc(orderItems.id));
+	for (const { orderId, ...item } of rows) (out[orderId] ??= []).push(item);
+	return out;
+}
+
 export const orderUrl = (id: string) => `${PUBLIC_APP_URL}/order/${id}`;
 
 /* --------------------------------------------------------------- stripe */
 
 /** Opens (or reopens) a Stripe Checkout session for an order still waiting on payment. */
-export async function startCheckout(order: Order, items: Pick<OrderItem, 'name' | 'unitPriceCents' | 'quantity'>[]): Promise<string> {
+export async function startCheckout(order: Order, items: Pick<OrderItem, 'name' | 'unitPriceCents' | 'quantity' | 'options'>[]): Promise<string> {
 	const stripe = getStripe();
 
 	if (order.stripeSessionId) {
@@ -247,10 +290,18 @@ export async function startCheckout(order: Order, items: Pick<OrderItem, 'name' 
 			mode: 'payment',
 			discounts,
 			currency: CURRENCY,
-			line_items: items.map((i) => ({
-				quantity: i.quantity,
-				price_data: { currency: CURRENCY, unit_amount: i.unitPriceCents, product_data: { name: i.name } },
-			})),
+			line_items: [
+				...items.map((i) => ({
+					quantity: i.quantity,
+					price_data: {
+						currency: CURRENCY,
+						unit_amount: i.unitPriceCents,
+						// The receipt shows what was picked: "Flat white (Oat · Large)".
+						product_data: { name: (i.options?.length ? `${i.name} (${optionsLabel(i.options)})` : i.name).slice(0, 250) },
+					},
+				})),
+				...(order.tipCents > 0 ? [{ quantity: 1, price_data: { currency: CURRENCY, unit_amount: order.tipCents, product_data: { name: 'Tip for the team' } } }] : []),
+			],
 			customer_email: order.customerEmail || undefined,
 			client_reference_id: order.id,
 			metadata: { orderId: order.id, number: String(order.number) },
@@ -330,11 +381,12 @@ export async function expireCheckout(sessionId: string) {
 /**
  * Card payment couldn't start (Stripe down or refusing): turn a waiting order into a normal
  * pay-at-the-counter ticket so it still reaches the kitchen. Only touches orders still waiting.
+ * A tip chosen for the card is dropped: at the counter they can tip in person.
  */
 export async function payAtCounterInstead(orderId: string): Promise<Order | null> {
 	const [row] = await getDb()
 		.update(orders)
-		.set({ paymentMethod: 'counter', status: 'received' })
+		.set({ paymentMethod: 'counter', status: 'received', tipCents: 0, totalCents: sql`${orders.totalCents} - ${orders.tipCents}` })
 		.where(and(eq(orders.id, orderId), eq(orders.status, 'pending_payment'), ne(orders.paymentStatus, 'paid')))
 		.returning();
 	if (row) await audit(null, 'order.payment_fallback', 'order', orderId, { number: row.number });
@@ -361,7 +413,7 @@ export async function sendOrderConfirmation(order: Order, items?: OrderItem[]) {
 	if (!order.customerEmail) return;
 	try {
 		const lines = items ?? (await getOrder(order.id))?.items ?? [];
-		const { pickupMinutes } = await getSetting('ordering');
+		const pickupMinutes = pickupEstimate(await getSetting('ordering'));
 		await sendEmail({
 			to: order.customerEmail,
 			...orderEmail({
@@ -371,6 +423,7 @@ export async function sendOrderConfirmation(order: Order, items?: OrderItem[]) {
 				items: lines,
 				discountCents: order.discountCents,
 				discountLabel: order.discountLabel,
+				tipCents: order.tipCents,
 				totalCents: order.totalCents,
 				paid: order.paymentStatus === 'paid',
 				pickupMinutes,

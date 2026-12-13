@@ -18,7 +18,8 @@ const range = readRange(Astro.url.searchParams, 7);
 const db = getDb();
 const inRange = and(gte(orders.serviceDate, range.from), lte(orders.serviceDate, range.to));
 const counted = and(inRange, notInArray(orders.status, ['pending_payment', 'cancelled']));
-const paidSum = sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.totalCents} else 0 end), 0)`;
+// Revenue is what the food sold for: tips go to the team, so they're counted separately.
+const paidSum = sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.totalCents} - ${orders.tipCents} else 0 end), 0)`;
 
 const [[summary], [items], byDay, byType, bySource, byMethod, topItems, stamps] = await Promise.all([
 	db
@@ -31,6 +32,8 @@ const [[summary], [items], byDay, byType, bySource, byMethod, topItems, stamps] 
 			cancelled: sql<number>`count(case when ${orders.status} = 'cancelled' then 1 end)`,
 			discounts: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.discountCents} else 0 end), 0)`,
 			discounted: sql<number>`count(case when ${orders.paymentStatus} = 'paid' and ${orders.discountCents} > 0 then 1 end)`,
+			tips: sql<number>`coalesce(sum(case when ${orders.paymentStatus} = 'paid' then ${orders.tipCents} else 0 end), 0)`,
+			tipped: sql<number>`count(case when ${orders.paymentStatus} = 'paid' and ${orders.tipCents} > 0 then 1 end)`,
 		})
 		.from(orders)
 		.where(inRange),
@@ -48,7 +51,7 @@ const [[summary], [items], byDay, byType, bySource, byMethod, topItems, stamps] 
 	db.select({ key: orders.type, n: sql<number>`count(*)`, revenue: paidSum }).from(orders).where(counted).groupBy(orders.type),
 	db.select({ key: orders.source, n: sql<number>`count(*)`, revenue: paidSum }).from(orders).where(counted).groupBy(orders.source),
 	db
-		.select({ key: orders.paymentMethod, n: sql<number>`count(*)`, revenue: sql<number>`sum(${orders.totalCents})` })
+		.select({ key: orders.paymentMethod, n: sql<number>`count(*)`, revenue: sql<number>`sum(${orders.totalCents} - ${orders.tipCents})` })
 		.from(orders)
 		.where(and(inRange, eq(orders.paymentStatus, 'paid')))
 		.groupBy(orders.paymentMethod),
@@ -150,7 +153,7 @@ const next = shift(range, 1);
 			<div class="stat card">
 				<dt class="label">Revenue</dt>
 				<dd class="num">{formatMoney(revenue)}</dd>
-				<p class="small muted">Paid orders, after refunds</p>
+				<p class="small muted">Paid orders, after refunds. Tips not included</p>
 			</div>
 			<div class="stat card">
 				<dt class="label">Orders</dt>
@@ -169,10 +172,11 @@ const next = shift(range, 1);
 			</div>
 		</dl>
 		{
-			(num(summary?.unpaid) > 0 || num(summary?.refunded) > 0 || num(summary?.discounts) > 0) && (
+			(num(summary?.unpaid) > 0 || num(summary?.refunded) > 0 || num(summary?.discounts) > 0 || num(summary?.tips) > 0) && (
 				<div class="cluster">
 					{num(summary?.unpaid) > 0 && <span class="pill pill--danger">Still unpaid {formatMoney(num(summary?.unpaid))}</span>}
 					{num(summary?.discounts) > 0 && <span class="pill pill--line">Rewards & codes took off {formatMoney(num(summary?.discounts))} on {num(summary?.discounted)} orders</span>}
+					{num(summary?.tips) > 0 && <span class="pill pill--ok">Tips for the team {formatMoney(num(summary?.tips))} on {num(summary?.tipped)} orders</span>}
 					{num(summary?.refunded) > 0 && <span class="pill pill--line">Refunded {formatMoney(num(summary?.refunded))}</span>}
 				</div>
 			)

@@ -2,6 +2,7 @@
 /** One order on the kitchen board: a paper docket. */
 import Icon from '@serranos/brand/Icon.astro';
 import { formatMoney } from '@serranos/db/money';
+import { optionsLabel } from '@serranos/db/options';
 import type { Order, OrderItem } from '@serranos/db/schema';
 import { ADVANCE_LABEL } from '../lib/orders';
 import { clock } from '../lib/time';
@@ -39,6 +40,7 @@ const unpaid = order.paymentStatus !== 'paid';
 					<span class="num ticket__qty">{item.quantity}</span>
 					<span>
 						{item.name}
+						{item.options?.length ? <span class="ticket__opts">{optionsLabel(item.options)}</span> : null}
 						{item.note && <em class="ticket__note">{item.note}</em>}
 					</span>
 				</li>
@@ -51,7 +53,10 @@ const unpaid = order.paymentStatus !== 'paid';
 	<footer class="ticket__foot">
 		<div class="spread">
 			<span class:list={['pill', unpaid ? 'pill--danger' : 'pill--ok']}>{unpaid ? 'Unpaid' : order.paymentMethod === 'stripe' ? 'Paid online' : order.paymentMethod === 'reward' ? 'Covered by reward' : `Paid ${order.paymentMethod}`}</span>
-			<span class="num">{formatMoney(order.totalCents)}</span>
+			<span class="num">
+				{formatMoney(order.totalCents)}
+				{order.tipCents > 0 && <small class="ticket__tip">incl. {formatMoney(order.tipCents)} tip</small>}
+			</span>
 		</div>
 		<div class="ticket__actions">
 			{
@@ -188,11 +193,26 @@ const unpaid = order.paymentStatus !== 'paid';
 		color: var(--timber-text);
 	}
 
+	/* Options matter to whoever makes it: bold, not muted. */
+	.ticket__opts {
+		display: block;
+		font-size: 0.88rem;
+		font-weight: 600;
+		color: var(--timber-text);
+	}
+
 	.ticket__note {
 		display: block;
 		font-style: normal;
 		font-size: 0.86rem;
 		color: var(--beet);
+	}
+
+	.ticket__tip {
+		display: block;
+		color: var(--muted);
+		font-size: 0.75rem;
+		text-align: right;
 	}
 
 	.ticket__notes {

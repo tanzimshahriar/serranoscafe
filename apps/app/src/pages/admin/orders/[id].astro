@@ -4,6 +4,7 @@ import Admin from '../../../layouts/Admin.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import { auditLog, user as users, type OrderStatus } from '@serranos/db/schema';
 import { formatMoney } from '@serranos/db/money';
+import { optionsLabel } from '@serranos/db/options';
 import { getDb } from '../../../lib/db';
 import { isAdmin } from '../../../lib/auth';
 import { afterPost, readFlash, type Flash } from '../../../lib/http';
@@ -101,6 +102,7 @@ const sourceLabel = {
 							<span class="num">{i.quantity}×</span>
 							<span>
 								{i.name}
+								{i.options?.length ? <span class="opts">{optionsLabel(i.options)}</span> : null}
 								{i.note && <em>{i.note}</em>}
 							</span>
 							<span class="num muted">{formatMoney(i.unitPriceCents)}</span>
@@ -115,6 +117,12 @@ const sourceLabel = {
 						{order.discountLabel ?? 'Discount'} on {formatMoney(order.subtotalCents)}
 					</span>
 					<span class="num">−{formatMoney(order.discountCents)}</span>
+				</p>
+			)}
+			{order.tipCents > 0 && (
+				<p class="spread small">
+					<span>Tip for the team</span>
+					<span class="num">{formatMoney(order.tipCents)}</span>
 				</p>
 			)}
 			{order.notes && <p class="notice">“{order.notes}”</p>}
@@ -203,6 +211,13 @@ const sourceLabel = {
 </Admin>
 
 <style>
+	.opts {
+		display: block;
+		font-size: 0.88rem;
+		font-weight: 600;
+		color: var(--timber-text);
+	}
+
 	.detail {
 		display: grid;
 		grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);

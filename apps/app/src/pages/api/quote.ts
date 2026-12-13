@@ -14,7 +14,7 @@ const Body = z.object({
 	cart: z.string().max(20_000),
 });
 const Cart = z
-	.array(z.object({ id: z.uuid(), qty: z.number().int().min(1).max(MAX_QTY) }).loose())
+	.array(z.object({ id: z.uuid(), qty: z.number().int().min(1).max(MAX_QTY), opts: z.array(z.string().max(80)).max(40).optional() }).loose())
 	.min(1)
 	.max(MAX_LINES);
 

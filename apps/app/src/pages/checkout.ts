@@ -4,8 +4,9 @@
  */
 import type { APIRoute } from 'astro';
 import { z } from 'zod';
-import { createOrder, findPickedTable, payAtCounterInstead, findTableByToken, MAX_LINES, MAX_QTY, orderUrl, priceCart, sendOrderConfirmation, startCheckout } from '../lib/orders';
-import { getSetting } from '../lib/settings';
+import { createOrder, findPickedTable, payAtCounterInstead, findTableByToken, MAX_LINES, MAX_QTY, orderUrl, priceCart, sendOrderConfirmation, startCheckout, tipFor } from '../lib/orders';
+import { getSettings } from '../lib/settings';
+import { closedMessage, orderWindow } from '../lib/hours';
 import { stripeConfigured } from '../lib/stripe';
 import { throttle } from '../lib/throttle';
 import { ensureDevice } from '../lib/device';
@@ -13,7 +14,14 @@ import { EMAIL_RE, requestSubscription } from '../lib/newsletter';
 import { discountRefusal, quoteDiscount } from '../lib/rewards';
 
 const Cart = z
-	.array(z.object({ id: z.uuid(), qty: z.number().int().min(1).max(MAX_QTY), note: z.string().max(140).optional() }))
+	.array(
+		z.object({
+			id: z.uuid(),
+			qty: z.number().int().min(1).max(MAX_QTY),
+			note: z.string().max(140).optional(),
+			opts: z.array(z.string().max(80)).max(40).optional(),
+		}),
+	)
 	.min(1)
 	.max(MAX_LINES);
 
@@ -43,6 +51,8 @@ const Body = z.object({
 	/** A promo code, or a reward to spend points on. One or the other; checked again here. */
 	code: z.string().trim().max(40).optional(),
 	reward: z.union([z.uuid(), z.literal('')]).optional(),
+	/** Tip, in percent. Only one of the admin's choices counts, and only when paying by card. */
+	tip: z.coerce.number().int().min(0).max(100).optional(),
 	cart: z.string().max(20_000),
 });
 
@@ -73,11 +83,14 @@ export const POST: APIRoute = async ({ request, clientAddress, locals, cookies }
 		return json({ error: 'Your order didn’t come through properly. Please try again.' }, 400);
 	}
 
-	const ordering = await getSetting('ordering');
+	const { ordering, hours } = await getSettings(['ordering', 'hours']);
 	const dineIn = input.type === 'dine_in';
 	if (!ordering.enabled || (dineIn ? !ordering.tableEnabled : !ordering.pickupEnabled)) {
 		return json({ error: ordering.pausedMessage || 'We’ve paused orders for the moment. Please order at the counter.' }, 409);
 	}
+	// Checked here as well as on the menu: a page left open past closing must not get an order in.
+	const now = orderWindow(hours);
+	if (!now.open) return json({ error: closedMessage(now) }, 409);
 
 	const qrTable = dineIn && input.table ? await findTableByToken(input.table) : null;
 	const table = qrTable ?? (dineIn && input.tableId ? await findPickedTable({ id: input.tableId }) : null);
@@ -87,7 +100,7 @@ export const POST: APIRoute = async ({ request, clientAddress, locals, cookies }
 	if (!dineIn && !input.phone) return json({ error: 'Add a mobile number so we can reach you about your pickup.' }, 400);
 
 	const priced = await priceCart(cart);
-	if (!priced.ok) return json({ error: priced.error, unavailable: priced.unavailable }, 409);
+	if (!priced.ok) return json({ error: priced.error, unavailable: priced.unavailable, reselect: priced.options }, 409);
 
 	const quote = await quoteDiscount({
 		code: input.code,
@@ -97,15 +110,19 @@ export const POST: APIRoute = async ({ request, clientAddress, locals, cookies }
 		user: locals.user,
 	});
 	if (!quote.ok) return json({ error: quote.error, discount: true }, 409);
-	const totalCents = priced.subtotalCents - (quote.discount?.cents ?? 0);
+	const dueCents = priced.subtotalCents - (quote.discount?.cents ?? 0);
 
 	// Card first: pickup and picked tables pay up front, and only a scanned QR code (proof the
 	// customer is at the table) may choose the counter. If card payment isn't available, the order
 	// is still taken and paid at the counter: a lost sale is worse than an unpaid ticket staff can see.
 	const wantsCard = qrTable ? input.payment === 'stripe' : true;
 	// Nothing left to pay (a reward or code covered it all): straight to the kitchen, already settled.
-	const covered = totalCents === 0;
+	const covered = dueCents === 0;
 	const payment = covered ? 'reward' : wantsCard && stripeConfigured() ? 'stripe' : 'counter';
+	// Tips are taken by card only: at the counter people tip in person. Worked out here, from the
+	// amount due, never from a figure the browser sends.
+	const tipPercent = input.tip ?? 0;
+	const tipCents = payment === 'stripe' && ordering.tipsEnabled && ordering.tipPercents.includes(tipPercent) ? tipFor(dueCents, tipPercent) : 0;
 
 	let order;
 	try {
@@ -126,6 +143,7 @@ export const POST: APIRoute = async ({ request, clientAddress, locals, cookies }
 			lines: priced.lines,
 			subtotalCents: priced.subtotalCents,
 			discount: quote.discount,
+			tipCents,
 			paid: covered,
 		});
 	} catch (err) {

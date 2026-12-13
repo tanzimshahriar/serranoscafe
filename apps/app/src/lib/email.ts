@@ -25,6 +25,9 @@ const payload = (e: Email) => ({
 	reply_to: EMAIL_REPLY_TO || undefined,
 });
 
+/** For the admin's Connections panel. Resend's shared test sender only delivers to the account owner. */
+export const emailHealth = () => ({ key: Boolean(RESEND_API_KEY), ownSender: Boolean(EMAIL_FROM) && !/@resend\.dev>?$/i.test(EMAIL_FROM ?? '') });
+
 /** True with a Resend key; in development, emails print to the terminal instead. */
 export const emailConfigured = () => Boolean(RESEND_API_KEY) || import.meta.env.DEV;
 

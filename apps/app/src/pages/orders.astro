@@ -8,6 +8,7 @@ import { and, desc, eq, gte, isNull } from 'drizzle-orm';
 import Shop from '../layouts/Shop.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import OrderList from '../components/OrderList.astro';
+import { itemsByOrder } from '../lib/orders';
 import { orders } from '@serranos/db/schema';
 import { getDb } from '../lib/db';
 import { hashDevice, readDevice } from '../lib/device';
@@ -44,6 +45,7 @@ const list = user
 				.orderBy(desc(orders.createdAt))
 				.limit(30)
 		: [];
+const again = await itemsByOrder(list.map((o) => o.id));
 ---
 
 <Shop title="Your orders · Serranos Cafe">
@@ -58,7 +60,7 @@ const list = user
 				</p>
 			) : (
 				<div class="card">
-					<OrderList orders={list} />
+					<OrderList orders={list} again={again} />
 				</div>
 			)
 		}

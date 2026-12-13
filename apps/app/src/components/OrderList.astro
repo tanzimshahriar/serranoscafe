@@ -2,28 +2,32 @@
 /** A customer's orders as rows linking to each order's tracker. Used by /orders and /account. */
 import { formatMoney } from '@serranos/db/money';
 import type { Order } from '@serranos/db/schema';
-import { STATUS_LABEL } from '../lib/orders';
+import AgainButton from './AgainButton.astro';
+import { STATUS_LABEL, type itemsByOrder } from '../lib/orders';
 import { when } from '../lib/time';
 
 interface Props {
 	orders: Pick<Order, 'id' | 'number' | 'type' | 'tableLabel' | 'status' | 'totalCents' | 'createdAt'>[];
+	/** Items per order, to offer "Order again" (from `itemsByOrder`). */
+	again?: Awaited<ReturnType<typeof itemsByOrder>>;
 }
-const { orders } = Astro.props;
+const { orders, again } = Astro.props;
 ---
 
 <ul class="orders">
 	{
 		orders.map((o) => (
-			<li>
+			<li class="orders__item">
 				<a href={`/order/${o.id}`} class="orders__row">
 					<span class="num orders__no">#{o.number}</span>
 					<span>
 						<strong>{o.type === 'dine_in' ? `Table ${o.tableLabel}` : 'Takeaway'}</strong>
-						<span class="muted small"> · {when(o.createdAt)}</span>
+						<span class="muted small orders__when"> · {when(o.createdAt)}</span>
 					</span>
 					<span class="pill pill--line">{STATUS_LABEL[o.status]}</span>
 					<span class="num">{formatMoney(o.totalCents)}</span>
 				</a>
+				{again && o.status !== 'pending_payment' && <AgainButton number={o.number} items={again[o.id] ?? []} compact />}
 			</li>
 		))
 	}
@@ -38,18 +42,30 @@ const { orders } = Astro.props;
 		border-top: 1px solid var(--line);
 	}
 
+	.orders__item {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		border-bottom: 1px solid var(--line);
+	}
+
 	.orders__row {
+		flex: 1;
+		min-width: 0;
 		display: grid;
 		grid-template-columns: 3.4rem 1fr auto auto;
 		align-items: center;
 		gap: 12px;
 		padding: 14px 0;
-		border-bottom: 1px solid var(--line);
 		transition: padding 0.4s var(--ease-out);
 	}
 
 	.orders__row:hover {
 		padding-left: 8px;
+	}
+
+	.orders__when {
+		white-space: nowrap;
 	}
 
 	.orders__no {

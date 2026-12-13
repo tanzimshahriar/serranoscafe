@@ -10,6 +10,7 @@
     "./client": "./src/client.ts",
     "./menu": "./src/menu.ts",
     "./money": "./src/money.ts",
+    "./options": "./src/options.ts",
     "./tokens": "./src/tokens.ts",
     "./static-menu": "./src/static-menu.ts"
   },

@@ -2,20 +2,14 @@
  * The customer cart. Lives in localStorage; the server sees it once, at checkout, as a list of
  * item ids and quantities (prices are always worked out on the server).
  */
-
-interface Line {
-	id: string;
-	qty: number;
-	note?: string;
-}
+import { AGAIN_KEY, MAX_LINES, MAX_QTY, readCart, writeCart, type Again, type Line } from './cart-store';
+import { lineKey, optionsLabel, resolveOptions, type OptionGroup } from '@serranos/db/options';
 
 const root = document.querySelector<HTMLElement>('[data-order-menu]');
 
 if (root) {
-	const CART_KEY = 'serranos:cart:v1';
 	const ME_KEY = 'serranos:me:v1';
 	const ORDERS_KEY = 'serranos:orders:v1';
-	const MAX_AGE = 12 * 60 * 60 * 1000;
 	const open = root.dataset.open === 'true';
 
 	const money = new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' });
@@ -23,15 +17,34 @@ if (root) {
 
 	/* ----------------------------------------------------------- menu data */
 
-	const dishes = new Map<string, { name: string; price: number; available: boolean; el: HTMLElement }>();
+	interface Dish {
+		name: string;
+		price: number;
+		available: boolean;
+		el: HTMLElement;
+		options: OptionGroup[];
+		desc: string;
+	}
+	const dishes = new Map<string, Dish>();
 	for (const el of root.querySelectorAll<HTMLElement>('[data-dish]')) {
+		let options: OptionGroup[] = [];
+		try {
+			options = el.dataset.options ? (JSON.parse(el.dataset.options) as OptionGroup[]) : [];
+		} catch {
+			// Bad data: offer the plain item; checkout would refuse anything odd anyway.
+		}
 		dishes.set(el.dataset.dish!, {
 			name: el.dataset.name!,
 			price: Number(el.dataset.price),
 			available: el.dataset.available === 'true',
 			el,
+			options,
+			desc: el.dataset.desc ?? '',
 		});
 	}
+	const hasOptions = (id: string) => (dishes.get(id)?.options.length ?? 0) > 0;
+
+	const form = root.querySelector<HTMLFormElement>('[data-checkout]');
 
 	/* --------------------------------------------------------------- state */
 
@@ -43,24 +56,67 @@ if (root) {
 		}
 	};
 
-	let lines: Line[] = (() => {
-		const saved = read<{ lines: Line[]; at: number } | null>(CART_KEY, null);
-		if (!saved || Date.now() - saved.at > MAX_AGE) return [];
-		// Drop anything no longer on the menu or sold out since it was added.
-		return saved.lines.filter((l) => dishes.get(l.id)?.available);
-	})();
+	const save = () => writeCart(lines);
 
-	const save = () => localStorage.setItem(CART_KEY, JSON.stringify({ lines, at: Date.now() }));
-	const qtyOf = (id: string) => lines.find((l) => l.id === id)?.qty ?? 0;
+	/** A line's options checked against today's menu: defaults filled in, or null if it can't be had. */
+	function checkLine(l: Line): Line | null {
+		const dish = dishes.get(l.id);
+		if (!dish?.available) return null;
+		const r = resolveOptions(dish.name, dish.options, l.opts ?? []);
+		if (!r.ok) return null;
+		return { id: l.id, qty: l.qty, ...(l.note && { note: l.note }), ...(r.keys.length && { opts: r.keys }) };
+	}
+
+	const keyOf = (l: Line) => lineKey(l.id, l.opts);
+
+	/** Same item, same options: one line. */
+	function merge(list: Line[]): Line[] {
+		const out: Line[] = [];
+		for (const l of list) {
+			const same = out.find((o) => keyOf(o) === keyOf(l));
+			if (same) {
+				same.qty = Math.min(MAX_QTY, same.qty + l.qty);
+				same.note ||= l.note;
+			} else if (out.length < MAX_LINES) out.push({ ...l });
+		}
+		return out;
+	}
+
+	// Drop anything no longer on the menu, sold out, or whose options have changed since it was
+	// added, for good: it shouldn't slip back in later without the customer seeing it go.
+	const stored = readCart();
+	let lines: Line[] = merge(stored.map(checkLine).filter((l): l is Line => l !== null));
+	if (JSON.stringify(lines) !== JSON.stringify(stored)) save();
+	/** On the menu: every line of this dish, whatever its options. */
+	const qtyOf = (id: string) => lines.reduce((n, l) => n + (l.id === id ? l.qty : 0), 0);
+	const qtyOfKey = (key: string) => lines.find((l) => keyOf(l) === key)?.qty ?? 0;
 	const count = () => lines.reduce((n, l) => n + l.qty, 0);
-	const total = () => lines.reduce((n, l) => n + (dishes.get(l.id)?.price ?? 0) * l.qty, 0);
+	/** Base price plus options, as checkout will work it out. */
+	function unitPrice(l: Line) {
+		const dish = dishes.get(l.id);
+		if (!dish) return 0;
+		const r = resolveOptions(dish.name, dish.options, l.opts ?? []);
+		return dish.price + (r.ok ? r.extraCents : 0);
+	}
+	const total = () => lines.reduce((n, l) => n + unitPrice(l) * l.qty, 0);
 
-	function setQty(id: string, qty: number) {
-		const q = Math.max(0, Math.min(30, qty));
-		const line = lines.find((l) => l.id === id);
-		if (q === 0) lines = lines.filter((l) => l.id !== id);
+	/** Sets the quantity of one cart line (by its key); 0 removes it. A new key is a plain item. */
+	function setQty(key: string, qty: number) {
+		const q = Math.max(0, Math.min(MAX_QTY, qty));
+		const line = lines.find((l) => keyOf(l) === key);
+		if (q === 0) lines = lines.filter((l) => keyOf(l) !== key);
 		else if (line) line.qty = q;
-		else lines.push({ id, qty: q });
+		else if (lines.length < MAX_LINES) lines.push({ id: key, qty: q });
+		changed();
+	}
+
+	/** Adds a dish with these options (merging into a matching line). */
+	function addLine(id: string, opts: string[], qty: number) {
+		lines = merge([...lines, { id, qty, ...(opts.length && { opts }) }]);
+		changed();
+	}
+
+	function changed() {
 		save();
 		render();
 		requote();
@@ -80,6 +136,7 @@ if (root) {
 	}
 	let rewards: Rewards | null = null;
 	let discount: { cents: number; label: string } | null = null;
+	/** What the food comes to after any discount. Points and tips are worked out on this. */
 	const payable = () => Math.max(0, total() - (discount?.cents ?? 0));
 
 	const rewardBox = root.querySelector<HTMLElement>('[data-rewards]');
@@ -182,13 +239,43 @@ if (root) {
 		quoteTimer = window.setTimeout(quote, 350);
 	}
 
+	/* ---------------------------------------------------------------- tips */
+
+	// Only when paying by card, and never preselected. Checkout works the tip out again itself.
+	const tipBox = root.querySelector<HTMLFieldSetElement>('[data-tips]');
+	const tipRow = root.querySelector<HTMLElement>('[data-tip-row]');
+	const tipFor = (cents: number, percent: number) => Math.round((cents * percent) / 100);
+	const paymentChoice = () => (form?.elements.namedItem('payment') as RadioNodeList | HTMLInputElement | null)?.value;
+	const tipCents = () => {
+		if (!tipBox || tipBox.hidden) return 0;
+		return tipFor(payable(), Number((form?.elements.namedItem('tip') as RadioNodeList | null)?.value) || 0);
+	};
+	/** What the customer pays: food after discounts, plus any tip. */
+	const due = () => payable() + tipCents();
+
+	function renderTip() {
+		if (!tipBox) return;
+		const show = paymentChoice() === 'stripe' && payable() > 0;
+		tipBox.hidden = !show;
+		// A hidden choice isn't sent.
+		tipBox.disabled = !show;
+		for (const el of tipBox.querySelectorAll<HTMLElement>('[data-tip-amount]')) {
+			const percent = Number(el.closest('label')?.querySelector<HTMLInputElement>('[data-tip-percent]')?.value);
+			el.textContent = fmt(tipFor(payable(), percent));
+		}
+		if (tipRow) {
+			const tip = tipCents();
+			tipRow.hidden = tip === 0;
+			tipRow.querySelector('[data-tip-row-amount]')!.textContent = fmt(tip);
+		}
+	}
+
 	/* -------------------------------------------------------------- render */
 
 	const bar = root.querySelector<HTMLButtonElement>('[data-cart-open]');
 	const barCount = root.querySelector<HTMLElement>('[data-cart-count]');
 	const barTotal = root.querySelector<HTMLElement>('[data-cart-total]');
 	const dialog = root.querySelector<HTMLDialogElement>('[data-cart]');
-	const form = root.querySelector<HTMLFormElement>('[data-checkout]');
 	const list = root.querySelector<HTMLUListElement>('[data-cart-lines]');
 	const empty = root.querySelector<HTMLElement>('[data-cart-empty]');
 	const sum = root.querySelector<HTMLElement>('[data-cart-sum]');
@@ -202,7 +289,8 @@ if (root) {
 			if (!stepper) continue;
 			const q = qtyOf(id);
 			stepper.dataset.active = String(q > 0);
-			stepper.querySelector<HTMLElement>('[data-dec]')!.hidden = q === 0;
+			// With options, "one less" is ambiguous (which one?), so that's done in the cart.
+			stepper.querySelector<HTMLElement>('[data-dec]')!.hidden = q === 0 || dish.options.length > 0;
 			const qty = stepper.querySelector<HTMLElement>('[data-qty]')!;
 			qty.hidden = q === 0;
 			qty.textContent = String(q);
@@ -212,9 +300,11 @@ if (root) {
 	function lineEl(line: Line) {
 		const dish = dishes.get(line.id)!;
 		const li = document.createElement('li');
-		li.dataset.line = line.id;
+		li.dataset.line = keyOf(line);
 		const name = Object.assign(document.createElement('span'), { className: 'line__name', textContent: dish.name });
-		const price = Object.assign(document.createElement('span'), { className: 'line__price', textContent: fmt(dish.price * line.qty) });
+		const price = Object.assign(document.createElement('span'), { className: 'line__price', textContent: fmt(unitPrice(line) * line.qty) });
+		const r = line.opts?.length ? resolveOptions(dish.name, dish.options, line.opts) : null;
+		const opts = r?.ok ? Object.assign(document.createElement('span'), { className: 'line__opts', textContent: optionsLabel(r.chosen) }) : null;
 		const ctl = Object.assign(document.createElement('div'), { className: 'line__ctl' });
 		ctl.innerHTML =
 			'<div class="stepper"><button type="button" class="stepper__btn" data-line-dec aria-label="One less"><svg class="btn__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>' +
@@ -230,7 +320,7 @@ if (root) {
 		note.setAttribute('aria-label', `Note for ${dish.name}`);
 		note.dataset.lineNote = '';
 		ctl.append(note);
-		li.append(name, price, ctl);
+		li.append(name, price, ...(opts ? [opts] : []), ctl);
 		return li;
 	}
 
@@ -238,11 +328,27 @@ if (root) {
 		if (!list) return;
 		list.replaceChildren(...lines.map(lineEl));
 		if (empty) empty.hidden = lines.length > 0;
+		renderSuggestions();
 		renderTotals();
 	}
 
+	/** "Add something?": flagged items not already in the order, up to three. */
+	const suggestBox = root.querySelector<HTMLElement>('[data-suggest]');
+	function renderSuggestions() {
+		if (!suggestBox) return;
+		let shown = 0;
+		for (const li of suggestBox.querySelectorAll<HTMLElement>('[data-suggest-item]')) {
+			const id = li.dataset.suggestItem!;
+			const show = shown < 3 && lines.length > 0 && qtyOf(id) === 0 && Boolean(dishes.get(id)?.available);
+			li.hidden = !show;
+			if (show) shown++;
+		}
+		suggestBox.hidden = shown === 0;
+	}
+
 	function renderTotals() {
-		if (sum) sum.textContent = fmt(payable());
+		renderTip();
+		if (sum) sum.textContent = fmt(due());
 		if (discountRow) {
 			discountRow.hidden = !discount;
 			if (discount) {
@@ -256,8 +362,7 @@ if (root) {
 
 	function updateSubmit() {
 		if (!submitLabel || !form) return;
-		const payment = (form.elements.namedItem('payment') as RadioNodeList | HTMLInputElement | null)?.value;
-		submitLabel.textContent = payment === 'stripe' && payable() > 0 ? `Pay ${fmt(payable())}` : 'Send to the kitchen';
+		submitLabel.textContent = paymentChoice() === 'stripe' && due() > 0 ? `Pay ${fmt(due())}` : 'Send to the kitchen';
 		if (submit) submit.disabled = lines.length === 0;
 	}
 
@@ -279,17 +384,124 @@ if (root) {
 		if (dialog?.open) renderCart();
 	}
 
+	/* ------------------------------------------------------- options sheet */
+
+	// Dishes with options (milk, size, extras) open this sheet instead of going straight in.
+	const sheet = root.querySelector<HTMLDialogElement>('[data-sheet]');
+	const sheetGroups = sheet?.querySelector<HTMLElement>('[data-sheet-groups]');
+	let sheetDish: string | null = null;
+	let sheetQty = 1;
+	let sheetReturn: HTMLElement | null = null;
+
+	const sheetKeys = () => [...(sheetGroups?.querySelectorAll<HTMLInputElement>('input:checked') ?? [])].map((i) => i.value);
+
+	function openSheet(id: string, from: HTMLElement | null) {
+		const dish = dishes.get(id);
+		if (!dish?.available || !sheet || !sheetGroups || !open) return;
+		sheetDish = id;
+		sheetQty = 1;
+		sheetReturn = from;
+		sheet.querySelector('[data-sheet-title]')!.textContent = dish.name;
+		const desc = sheet.querySelector<HTMLElement>('[data-sheet-desc]')!;
+		desc.textContent = dish.desc;
+		desc.hidden = !dish.desc;
+
+		sheetGroups.replaceChildren(
+			...dish.options.map((g) => {
+				const set = document.createElement('fieldset');
+				if (g.pick === 'any' && g.max) set.dataset.max = String(g.max);
+				const legend = document.createElement('legend');
+				const hint = g.pick === 'one' ? 'Pick one' : g.max ? `Up to ${g.max}` : 'Optional';
+				legend.append(Object.assign(document.createElement('span'), { textContent: g.name }), Object.assign(document.createElement('small'), { textContent: hint }));
+				set.append(legend);
+				const firstOpen = g.choices.find((c) => !c.soldOut);
+				for (const c of g.choices) {
+					const label = document.createElement('label');
+					label.className = 'opt';
+					const input = Object.assign(document.createElement('input'), {
+						type: g.pick === 'one' ? 'radio' : 'checkbox',
+						name: `opt-${g.id}`,
+						value: `${g.id}.${c.id}`,
+						disabled: Boolean(c.soldOut),
+						checked: g.pick === 'one' && c === firstOpen,
+					});
+					if (c.soldOut) input.dataset.soldOut = '';
+					label.append(
+						input,
+						Object.assign(document.createElement('span'), { textContent: c.soldOut ? `${c.name} · sold out` : c.name }),
+						Object.assign(document.createElement('span'), { className: 'opt__price', textContent: c.priceCents ? `+${fmt(c.priceCents)}` : '' }),
+					);
+					set.append(label);
+				}
+				return set;
+			}),
+		);
+		updateSheet();
+		sheet.showModal();
+		sheetGroups.scrollTop = 0;
+	}
+
+	function updateSheet() {
+		const dish = sheetDish ? dishes.get(sheetDish) : undefined;
+		if (!dish || !sheet || !sheetGroups) return;
+		// "Up to 2": once two are ticked, the rest wait until one is unticked.
+		for (const set of sheetGroups.querySelectorAll<HTMLFieldSetElement>('fieldset[data-max]')) {
+			const boxes = [...set.querySelectorAll<HTMLInputElement>('input')];
+			const full = boxes.filter((b) => b.checked).length >= Number(set.dataset.max);
+			for (const b of boxes) if (!('soldOut' in b.dataset)) b.disabled = full && !b.checked;
+		}
+		const r = resolveOptions(dish.name, dish.options, sheetKeys());
+		const each = dish.price + (r.ok ? r.extraCents : 0);
+		sheet.querySelector('[data-sheet-qty]')!.textContent = String(sheetQty);
+		sheet.querySelector('[data-sheet-add-label]')!.textContent = `Add ${sheetQty} · ${fmt(each * sheetQty)}`;
+		sheet.querySelector<HTMLButtonElement>('[data-sheet-dec]')!.disabled = sheetQty <= 1;
+		sheet.querySelector<HTMLButtonElement>('[data-sheet-inc]')!.disabled = sheetQty >= MAX_QTY;
+		sheet.querySelector<HTMLButtonElement>('[data-sheet-add]')!.disabled = !r.ok;
+	}
+
+	sheet?.addEventListener('change', updateSheet);
+	sheet?.addEventListener('click', (event) => {
+		const t = event.target as Element;
+		if (event.target === sheet || t.closest('[data-sheet-close]')) sheet.close();
+		else if (t.closest('[data-sheet-dec]')) sheetQty = Math.max(1, sheetQty - 1);
+		else if (t.closest('[data-sheet-inc]')) sheetQty = Math.min(MAX_QTY, sheetQty + 1);
+		else return;
+		updateSheet();
+	});
+	sheet?.querySelector('[data-sheet-form]')?.addEventListener('submit', (event) => {
+		event.preventDefault();
+		const dish = sheetDish ? dishes.get(sheetDish) : undefined;
+		if (!dish || !sheetDish) return;
+		const r = resolveOptions(dish.name, dish.options, sheetKeys());
+		if (!r.ok) return;
+		addLine(sheetDish, r.keys, sheetQty);
+		sheet.close();
+		if (dialog?.open) renderCart();
+	});
+	sheet?.addEventListener('close', () => {
+		sheetDish = null;
+		if (sheetReturn?.isConnected) sheetReturn.focus();
+	});
+
 	/* -------------------------------------------------------------- events */
 
 	root.addEventListener('click', (event) => {
 		const t = event.target as Element;
-		const dish = t.closest<HTMLElement>('[data-dish]');
-		if (dish && t.closest('[data-inc]')) setQty(dish.dataset.dish!, qtyOf(dish.dataset.dish!) + 1);
-		else if (dish && t.closest('[data-dec]')) setQty(dish.dataset.dish!, qtyOf(dish.dataset.dish!) - 1);
+		const dishId = t.closest<HTMLElement>('[data-dish]')?.dataset.dish;
+		if (dishId && t.closest('[data-inc]')) {
+			if (hasOptions(dishId)) openSheet(dishId, t.closest<HTMLElement>('[data-inc]'));
+			else setQty(dishId, qtyOfKey(dishId) + 1);
+		} else if (dishId && t.closest('[data-dec]')) setQty(dishId, qtyOfKey(dishId) - 1);
 
 		const line = t.closest<HTMLElement>('[data-line]');
-		if (line && t.closest('[data-line-inc]')) setQty(line.dataset.line!, qtyOf(line.dataset.line!) + 1);
-		else if (line && t.closest('[data-line-dec]')) setQty(line.dataset.line!, qtyOf(line.dataset.line!) - 1);
+		if (line && t.closest('[data-line-inc]')) setQty(line.dataset.line!, qtyOfKey(line.dataset.line!) + 1);
+		else if (line && t.closest('[data-line-dec]')) setQty(line.dataset.line!, qtyOfKey(line.dataset.line!) - 1);
+
+		const suggested = t.closest<HTMLElement>('[data-suggest-add]')?.dataset.suggestAdd;
+		if (suggested) {
+			if (hasOptions(suggested)) openSheet(suggested, null);
+			else setQty(suggested, qtyOfKey(suggested) + 1);
+		}
 
 		if (t.closest('[data-cart-open]')) {
 			renderCart();
@@ -312,7 +524,8 @@ if (root) {
 	root.addEventListener('input', (event) => {
 		const input = event.target as HTMLInputElement;
 		if (input.matches('[data-line-note]')) {
-			const line = lines.find((l) => l.id === input.closest<HTMLElement>('[data-line]')?.dataset.line);
+			const key = input.closest<HTMLElement>('[data-line]')?.dataset.line;
+			const line = lines.find((l) => keyOf(l) === key);
 			if (line) {
 				line.note = input.value.slice(0, 140);
 				save();
@@ -327,7 +540,7 @@ if (root) {
 
 	form?.addEventListener('change', (event) => {
 		const name = (event.target as HTMLInputElement).name;
-		if (name === 'payment') updateSubmit();
+		if (name === 'payment' || name === 'tip') renderTotals();
 		if (name === 'reward') {
 			// One offer per order: picking a reward clears the code.
 			if (codeInput) codeInput.value = '';
@@ -422,6 +635,7 @@ if (root) {
 				error?: string;
 				unavailable?: string[];
 				discount?: boolean;
+				reselect?: string;
 			};
 			if (res.ok && data.redirect) {
 				if (data.order) {
@@ -449,9 +663,19 @@ if (root) {
 				render();
 				renderCart();
 			}
+			if (data.reselect) {
+				// That item's choices changed since it was added: take it out so it can be picked afresh.
+				lines = lines.filter((l) => l.id !== data.reselect);
+				save();
+				render();
+				renderCart();
+			}
 			if (data.discount) {
-				// The code or reward was refused: drop it from the total so what's shown is what's charged.
+				// The code or reward was refused: drop it from the total so what's shown is what's charged,
+				// and from the form, so trying again doesn't send it (and fail) again.
 				discount = null;
+				if (rewardSelect) rewardSelect.value = '';
+				if (codeInput) codeInput.value = '';
 				say(data.error ?? '', 'error');
 				renderTotals();
 			}
@@ -476,6 +700,38 @@ if (root) {
 		recentBox.append(a);
 		recentBox.hidden = false;
 	}
+
+	/* ------------------------------------------------------ order again */
+
+	// Arriving from "Order again" (src/scripts/again.ts): its items are already in the cart.
+	const againNote = root.querySelector<HTMLElement>('[data-cart-note]');
+	const againRaw = sessionStorage.getItem(AGAIN_KEY);
+	if (againRaw) {
+		sessionStorage.removeItem(AGAIN_KEY);
+		try {
+			const again = JSON.parse(againRaw) as Again;
+			const missing = [...new Set(again.items.filter((i) => !i.id || !lines.some((l) => l.id === i.id)).map((i) => i.name))];
+			const added = again.items.length > missing.length;
+			const gone = missing.length ? `${missing.join(', ')} ${missing.length === 1 ? 'isn’t' : 'aren’t'} available right now.` : '';
+			const text = added ? `We’ve added your order #${again.number}, at today’s prices. ${gone}`.trim() : `Nothing from order #${again.number} is available right now.`;
+			if (added && open && dialog && againNote) {
+				againNote.textContent = text;
+				againNote.hidden = false;
+				renderCart();
+				dialog.showModal();
+				void loadRewards();
+			} else if (recentBox) {
+				recentBox.textContent = added ? `${text} It’s in your order for later.` : text;
+				recentBox.classList.toggle('notice--ok', added);
+				recentBox.hidden = false;
+			}
+		} catch {
+			// A bad note is just ignored: the cart itself is already saved.
+		}
+	}
+	dialog?.addEventListener('close', () => {
+		if (againNote) againNote.hidden = true;
+	});
 
 	/* ------------------------------------------------- category scrollspy */
 

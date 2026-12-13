@@ -32,9 +32,16 @@ if (Astro.request.method === 'POST') {
 		else {
 			const [existing] = await db.select().from(users).where(eq(users.email, email));
 			if (existing) {
-				await db.update(users).set({ role }).where(eq(users.id, existing.id));
-				await audit(me, 'team.role', 'user', existing.id, { email, from: existing.role, to: role });
-				flash = ok(`${email} already had an account. They’re now ${role}.`);
+				// Same rules as changing a role below: this form must not be a way around them.
+				const [{ n: otherAdmins }] = await db.select({ n: count() }).from(users).where(and(eq(users.role, 'admin'), ne(users.id, existing.id)));
+				if (existing.id === me.id) flash = fail('You can’t change your own role.');
+				else if (existing.role === 'admin' && role !== 'admin' && otherAdmins === 0) flash = fail('There must always be at least one admin.');
+				else {
+					await db.update(users).set({ role }).where(eq(users.id, existing.id));
+					if (role !== 'admin') await db.delete(session).where(eq(session.userId, existing.id));
+					await audit(me, 'team.role', 'user', existing.id, { email, from: existing.role, to: role });
+					flash = ok(`${email} already had an account. They’re now ${role}.`);
+				}
 			} else {
 				const id = crypto.randomUUID();
 				await db.batch([

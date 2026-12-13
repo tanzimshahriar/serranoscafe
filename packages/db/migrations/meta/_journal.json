@@ -29,6 +29,20 @@
       "when": 1797078746172,
       "tag": "0003_offers_rewards",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797105881945,
+      "tag": "0004_order_tips",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797131277914,
+      "tag": "0005_item_options",
+      "breakpoints": true
     }
   ]
 }

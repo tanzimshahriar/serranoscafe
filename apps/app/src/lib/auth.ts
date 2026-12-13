@@ -13,6 +13,11 @@ import { passwordResetEmail } from './email-templates';
 import { awardSignupBonus } from './rewards';
 
 if (!BETTER_AUTH_SECRET && !import.meta.env.DEV) throw new Error('BETTER_AUTH_SECRET is not set');
+/**
+ * The secret signs every session cookie, so a short one weakens every sign-in. Flagged on the
+ * admin's Settings page rather than refusing to start, so a deploy never takes ordering down.
+ */
+export const authSecretStrong = () => import.meta.env.DEV || (BETTER_AUTH_SECRET ?? '').length >= 32;
 
 export const auth = betterAuth({
 	appName: 'Serranos Cafe',

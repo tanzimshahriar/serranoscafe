@@ -12,9 +12,9 @@ import { orderItems, orders, type OrderItem, type OrderStatus } from '@serranos/
 import { formatMoney } from '@serranos/db/money';
 import { getDb } from '../../lib/db';
 import { afterPost, readFlash, type Flash } from '../../lib/http';
-import { handleOrderAction } from '../../lib/admin-orders';
-import { serviceDate } from '../../lib/time';
-import { getSetting } from '../../lib/settings';
+import { BUSY_CHOICES, handleOrderAction } from '../../lib/admin-orders';
+import { clock, serviceDate } from '../../lib/time';
+import { busyExtra, getSetting, pickupEstimate } from '../../lib/settings';
 
 const user = Astro.locals.user!;
 let flash: Flash | null = readFlash(Astro.url);
@@ -54,6 +54,7 @@ const columns = [
 	{ status: 'ready', title: 'Ready', hint: 'To serve or collect' },
 ] as const;
 const unpaidCount = active.filter((o) => o.paymentStatus !== 'paid').length;
+const busy = busyExtra(ordering);
 ---
 
 <Admin title="Orders" eyebrow={`Today · ${new Date().toLocaleDateString('en-AU', { timeZone: 'Australia/Melbourne', weekday: 'long', day: 'numeric', month: 'long' })}`} flash={flash} refresh wide>
@@ -76,6 +77,23 @@ const unpaidCount = active.filter((o) => o.paymentStatus !== 'paid').length;
 			<span class="label">Unpaid</span>
 			<strong class="num">{unpaidCount}</strong>
 		</div>
+		<form method="post" data-enhance class:list={['stat busy', { 'stat--warn': busy > 0 }]} aria-labelledby="busy-label">
+			<input type="hidden" name="intent" value="busy" />
+			<span class="label" id="busy-label">Pickup quote{busy > 0 && <> · busy till {clock(new Date(ordering.busyUntil))}</>}</span>
+			<strong class="num">{pickupEstimate(ordering)} min</strong>
+			<span class="busy__btns">
+				{BUSY_CHOICES.map((m) => (
+					<button class="busy__btn" type="submit" name="minutes" value={String(m)} aria-pressed={busy === m ? "true" : "false"} title={`Kitchen busy: add ${m} minutes to pickup times for the next 90 minutes`}>
+						+{m}
+					</button>
+				))}
+				{busy > 0 && (
+					<button class="busy__btn" type="submit" name="minutes" value="0">
+						Normal
+					</button>
+				)}
+			</span>
+		</form>
 		{
 			(waiting?.n ?? 0) > 0 && (
 				<p class="stat stat--note small muted">
@@ -118,6 +136,35 @@ const unpaidCount = active.filter((o) => o.paymentStatus !== 'paid').length;
 </Admin>
 
 <style>
+	.busy__btns {
+		display: flex;
+		gap: 4px;
+	}
+
+	.busy__btn {
+		min-height: 32px;
+		padding: 4px 10px;
+		border: 0;
+		border-radius: 999px;
+		background: transparent;
+		box-shadow: inset 0 0 0 1px var(--line);
+		color: var(--ink);
+		font: inherit;
+		font-size: 0.82rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.busy__btn:hover {
+		background: var(--line);
+	}
+
+	.busy__btn[aria-pressed='true'] {
+		background: var(--ink);
+		color: var(--paper);
+		box-shadow: none;
+	}
+
 	.stats {
 		display: flex;
 		flex-wrap: wrap;

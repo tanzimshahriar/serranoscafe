@@ -1,0 +1,61 @@
+---
+/** "Order again" for a past order. Works in the browser (src/scripts/again.ts); hidden if nothing on it is still on the menu. */
+import Icon from '@serranos/brand/Icon.astro';
+import type { OrderItem } from '@serranos/db/schema';
+
+interface Props {
+	number: number;
+	items: Pick<OrderItem, 'menuItemId' | 'name' | 'quantity' | 'note' | 'options'>[];
+	/** The menu to go back to: the table's QR page for an order placed there today, else "/". */
+	to?: string;
+	/** In a list: icon only on small screens. */
+	compact?: boolean;
+	class?: string;
+}
+
+const { number, items, to = '/', compact = false, class: className } = Astro.props;
+const payload = JSON.stringify({
+	number,
+	to,
+	items: items.map((i) => ({ id: i.menuItemId, name: i.name, qty: i.quantity, note: i.note, opts: i.options?.map((o) => o.key) })),
+});
+---
+
+{
+	items.some((i) => i.menuItemId) && (
+		<button type="button" class:list={['btn btn--sm btn--ghost again', compact && 'again--compact', className]} data-again={payload} aria-label={compact ? `Order #${number} again` : undefined}>
+			<Icon name="refresh" />
+			<span class="again__label">Order again</span>
+			{compact && <span class="again__short" aria-hidden="true">Again</span>}
+		</button>
+	)
+}
+
+<script>
+	import '../scripts/again';
+</script>
+
+<style>
+	.again {
+		white-space: nowrap;
+	}
+
+	.again__short {
+		display: none;
+	}
+
+	@media (max-width: 560px) {
+		.again--compact .again__short {
+			display: inline;
+		}
+
+		.again--compact .again__label {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip-path: inset(50%);
+			white-space: nowrap;
+		}
+	}
+</style>

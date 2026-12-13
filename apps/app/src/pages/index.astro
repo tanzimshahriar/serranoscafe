@@ -6,11 +6,12 @@
 import Shop from '../layouts/Shop.astro';
 import OrderMenu from '../components/OrderMenu.astro';
 import { cacheMenuPage, loadMenu } from '../lib/menu';
-import { getSetting } from '../lib/settings';
+import { getSettings } from '../lib/settings';
+import { orderWindow } from '../lib/hours';
 import { listTablesForPicker } from '../lib/orders';
 import { stripeConfigured } from '../lib/stripe';
 
-const [menu, ordering, tables] = await Promise.all([loadMenu(), getSetting('ordering'), listTablesForPicker()]);
+const [menu, { ordering, hours }, tables] = await Promise.all([loadMenu(), getSettings(['ordering', 'hours']), listTablesForPicker()]);
 cacheMenuPage(Astro.response.headers);
 const wanted = Astro.url.searchParams.get('table')?.trim();
 const initialTableId = wanted ? (tables.find((t) => t.label.toLowerCase() === wanted.toLowerCase())?.id ?? null) : null;
@@ -21,5 +22,5 @@ const initialTableId = wanted ? (tables.find((t) => t.label.toLowerCase() === wa
 	description="Order Serranos Cafe takeaway for pickup, or order to your table: halal brunch, burgers and specialty coffee in Tarneit."
 	index
 >
-	<OrderMenu menu={menu} ordering={ordering} table={null} stripeReady={stripeConfigured()} tables={tables} initialTableId={initialTableId} />
+	<OrderMenu menu={menu} ordering={ordering} hours={orderWindow(hours)} table={null} stripeReady={stripeConfigured()} tables={tables} initialTableId={initialTableId} />
 </Shop>

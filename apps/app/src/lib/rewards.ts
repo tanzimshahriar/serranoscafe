@@ -131,7 +131,8 @@ async function quoteReward(rewardId: string, lines: PricedLine[], subtotalCents:
 	if (reward.kind === 'item') {
 		const line = reward.menuItemId ? lines.find((l) => l.menuItemId === reward.menuItemId) : undefined;
 		if (!line) return { ok: false, error: `Add ${reward.name.replace(/^free\s+/i, '')} to your order to use this reward.` };
-		cents = line.unitPriceCents;
+		// The item itself: options (oat milk, extra shot) are still paid for.
+		cents = line.basePriceCents;
 	} else {
 		cents = reward.amountCents ?? 0;
 	}
@@ -175,7 +176,7 @@ export function discountRefusal(err: unknown): string | null {
 export async function settleOrder(orderId: string): Promise<void> {
 	const db = getDb();
 	const [row] = await db
-		.select({ userId: orders.userId, status: orders.status, paymentStatus: orders.paymentStatus, totalCents: orders.totalCents, role: users.role })
+		.select({ userId: orders.userId, status: orders.status, paymentStatus: orders.paymentStatus, totalCents: orders.totalCents, tipCents: orders.tipCents, role: users.role })
 		.from(orders)
 		.leftJoin(users, eq(users.id, orders.userId))
 		.where(eq(orders.id, orderId));
@@ -202,7 +203,8 @@ export async function settleOrder(orderId: string): Promise<void> {
 	if (row.paymentStatus !== 'paid' || !row.userId || row.role !== 'customer') return;
 	const loyalty = await getSetting('loyalty');
 	if (!loyalty.enabled) return;
-	const earned = pointsFor(row.totalCents, loyalty.pointsPerDollar);
+	// Tips go to the team, so they earn nothing.
+	const earned = pointsFor(row.totalCents - row.tipCents, loyalty.pointsPerDollar);
 	if (earned <= 0) return;
 	await db.insert(pointsLedger).values({ userId: row.userId, delta: earned, reason: 'earn', orderId }).onConflictDoNothing();
 }

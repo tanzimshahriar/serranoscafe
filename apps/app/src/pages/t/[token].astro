@@ -4,12 +4,13 @@ import Shop from '../../layouts/Shop.astro';
 import OrderMenu from '../../components/OrderMenu.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import { cacheMenuPage, loadMenu } from '../../lib/menu';
-import { getSetting } from '../../lib/settings';
+import { getSettings } from '../../lib/settings';
+import { orderWindow } from '../../lib/hours';
 import { findTableByToken } from '../../lib/orders';
 import { stripeConfigured } from '../../lib/stripe';
 
 const token = Astro.params.token ?? '';
-const [table, menu, ordering] = await Promise.all([findTableByToken(token), loadMenu(), getSetting('ordering')]);
+const [table, menu, { ordering, hours }] = await Promise.all([findTableByToken(token), loadMenu(), getSettings(['ordering', 'hours'])]);
 if (table) cacheMenuPage(Astro.response.headers);
 else Astro.response.status = 404;
 ---
@@ -17,7 +18,7 @@ else Astro.response.status = 404;
 {
 	table ? (
 		<Shop title={`Table ${table.label} · Serranos Cafe`} context={`Table ${table.label}`} home={`/t/${table.token}`}>
-			<OrderMenu menu={menu} ordering={ordering} table={{ label: table.label, token: table.token }} stripeReady={stripeConfigured()} />
+			<OrderMenu menu={menu} ordering={ordering} hours={orderWindow(hours)} table={{ label: table.label, token: table.token }} stripeReady={stripeConfigured()} />
 		</Shop>
 	) : (
 		<Shop title="Table not found · Serranos Cafe">

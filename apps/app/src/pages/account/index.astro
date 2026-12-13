@@ -4,6 +4,7 @@ import Shop from '../../layouts/Shop.astro';
 import Flash from '../../components/Flash.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import OrderList from '../../components/OrderList.astro';
+import { itemsByOrder } from '../../lib/orders';
 import { formatMoney } from '@serranos/db/money';
 import { orders, subscribers } from '@serranos/db/schema';
 import { getDb } from '../../lib/db';
@@ -61,6 +62,7 @@ const [history, [sub], rewards, points] = await Promise.all([
 	rewardsSummary(user),
 	canCollectPoints(user) ? pointsHistory(user.id, 10) : Promise.resolve([]),
 ]);
+const again = await itemsByOrder(history.map((o) => o.id));
 const nextReward = rewards.enabled ? rewards.rewards.find((r) => !r.affordable) : undefined;
 const subStatus = sub?.status ?? null;
 ---
@@ -85,7 +87,7 @@ const subStatus = sub?.status ?? null;
 					history.length === 0 ? (
 						<p class="muted">No orders yet. Orders you place signed in show up here, and so do orders placed on this device before you signed up, if they used this email address or none.</p>
 					) : (
-						<OrderList orders={history} />
+						<OrderList orders={history} again={again} />
 					)
 				}
 			</section>

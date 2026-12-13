@@ -1,12 +1,15 @@
 ---
-/** Ordering switches: pause everything, or just tables or pickup, and the quoted pickup time. */
+/** Ordering switches (pause everything, or just tables or pickup), tips, and opening hours. */
 import Admin from '../../layouts/Admin.astro';
 import Icon from '@serranos/brand/Icon.astro';
-import { afterPost, bool, int, ok, readFlash, str, type Flash } from '../../lib/http';
-import { getSetting, setSetting } from '../../lib/settings';
+import { afterPost, bool, fail, int, ok, readFlash, str, type Flash } from '../../lib/http';
+import { getSettings, setSetting, type DayHours } from '../../lib/settings';
+import { DATE_RE, DAY_NAMES, orderWindow, TIME_RE } from '../../lib/hours';
+import { serviceDate, shortDay, startOfServiceDate } from '../../lib/time';
 import { audit } from '../../lib/audit';
-import { stripeConfigured } from '../../lib/stripe';
-import { emailConfigured } from '../../lib/email';
+import { stripeHealth } from '../../lib/stripe';
+import { authSecretStrong } from '../../lib/auth';
+import { emailHealth } from '../../lib/email';
 import { deployConfigured } from '../../lib/deploy';
 import { getStorage } from '../../lib/storage';
 
@@ -15,39 +18,183 @@ let flash: Flash | null = readFlash(Astro.url);
 
 if (Astro.request.method === 'POST') {
 	const fd = await Astro.request.formData();
-	const next = await setSetting('ordering', {
-		enabled: bool(fd, 'enabled'),
-		tableEnabled: bool(fd, 'tableEnabled'),
-		pickupEnabled: bool(fd, 'pickupEnabled'),
-		pickupMinutes: int(fd, 'pickupMinutes', 5, 120, 20),
-		pausedMessage: str(fd, 'pausedMessage', 140),
-	});
-	await audit(user, 'settings.ordering', 'settings', 'ordering', next);
-	flash = ok('Settings saved. Customers see them within about 20 seconds.');
+	if (fd.get('form') === 'hours') flash = await saveHours(fd);
+	else if (fd.get('form') === 'closed-day') flash = await openAgainOn(str(fd, 'removeDate', 10));
+	else {
+		// "5, 10, 15": whole percents from 1 to 30, up to three of them.
+		const tipPercents = [...new Set(str(fd, 'tipPercents', 40).split(/[\s,%]+/).filter(Boolean).map(Number))].sort((a, b) => a - b);
+		if (bool(fd, 'tipsEnabled') && (!tipPercents.length || tipPercents.length > 3 || tipPercents.some((n) => !Number.isInteger(n) || n < 1 || n > 30))) {
+			flash = fail('Tip choices: up to three whole percents from 1 to 30, such as 5, 10, 15.');
+		} else {
+			const next = await setSetting('ordering', {
+				enabled: bool(fd, 'enabled'),
+				tableEnabled: bool(fd, 'tableEnabled'),
+				pickupEnabled: bool(fd, 'pickupEnabled'),
+				pickupMinutes: int(fd, 'pickupMinutes', 5, 120, 20),
+				pausedMessage: str(fd, 'pausedMessage', 140),
+				tipsEnabled: bool(fd, 'tipsEnabled'),
+				...(tipPercents.length && { tipPercents }),
+			});
+			await audit(user, 'settings.ordering', 'settings', 'ordering', next);
+			flash = ok('Settings saved. Customers see them within about 20 seconds.');
+		}
+	}
 	const res = afterPost(Astro, flash);
 	if (res) return res;
 }
 
-const ordering = await getSetting('ordering');
-const checks = [
-	{ label: 'Database', ok: true, hint: 'Connected' },
-	{ label: 'Stripe payments', ok: stripeConfigured(), hint: 'STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET' },
-	{ label: 'Email (Resend)', ok: emailConfigured(), hint: 'RESEND_API_KEY, EMAIL_FROM' },
-	{ label: 'Photo uploads (Blob)', ok: Boolean(getStorage()), hint: 'BLOB_READ_WRITE_TOKEN' },
-	{ label: 'Website rebuilds', ok: deployConfigured(), hint: 'WEBSITE_DEPLOY_HOOK_URL' },
+async function saveHours(fd: FormData): Promise<Flash> {
+	const { hours } = await getSettings(['hours']);
+	const week: DayHours[] = [];
+	for (const [i, name] of DAY_NAMES.entries()) {
+		const open = str(fd, `open-${i}`, 5);
+		const close = str(fd, `close-${i}`, 5);
+		const closed = !bool(fd, `on-${i}`);
+		if (!closed && (!TIME_RE.test(open) || !TIME_RE.test(close))) return fail(`${name}: add an opening and a closing time.`);
+		if (!closed && close <= open) return fail(`${name}: closing time must be after opening time.`);
+		week.push({ closed, open: TIME_RE.test(open) ? open : hours.week[i].open, close: TIME_RE.test(close) ? close : hours.week[i].close });
+	}
+	const today = serviceDate();
+	const dates = new Set(hours.closedDates.filter((d) => d >= today));
+	const add = str(fd, 'addDate', 10);
+	if (add) {
+		if (!DATE_RE.test(add) || add < today) return fail('Pick a closed day from today on.');
+		dates.add(add);
+	}
+	const next = await setSetting('hours', {
+		enabled: bool(fd, 'hoursEnabled'),
+		week,
+		lastOrderMinutes: int(fd, 'lastOrderMinutes', 0, 120, 15),
+		closedDates: [...dates].sort().slice(0, 60),
+	});
+	await audit(user, 'settings.hours', 'settings', 'hours', next);
+	return ok(add ? 'Saved, and closed day added.' : 'Opening hours saved. Customers see them within about 20 seconds.');
+}
+
+/** Takes a day off the closed list. Its own form, so it never saves half-edited hours. */
+async function openAgainOn(date: string): Promise<Flash> {
+	const { hours } = await getSettings(['hours']);
+	const next = await setSetting('hours', { closedDates: hours.closedDates.filter((d) => d !== date && d >= serviceDate()) });
+	await audit(user, 'settings.hours', 'settings', 'hours', next);
+	return ok('Closed day removed.');
+}
+
+const { ordering, hours } = await getSettings(['ordering', 'hours']);
+const now = orderWindow(hours);
+const dayLabel = (d: string) => shortDay(startOfServiceDate(d)).replace(',', '');
+type CheckState = 'on' | 'warn' | 'off';
+const stripe = stripeHealth();
+const mail = emailHealth();
+const dev = import.meta.env.DEV;
+/** Each connection, and in plain words what's missing or risky. */
+const checks: { label: string; state: CheckState; note?: string }[] = [
+	{ label: 'Database', state: 'on' },
+	{
+		label: 'Sign-in secret',
+		state: authSecretStrong() ? 'on' : 'warn',
+		note: authSecretStrong() ? undefined : 'BETTER_AUTH_SECRET is shorter than 32 characters. Replace it with `openssl rand -base64 32` (everyone signs in again).',
+	},
+	{
+		label: 'Card payments (Stripe)',
+		state: !stripe.key ? 'off' : stripe.testMode && !dev ? 'warn' : 'on',
+		note: !stripe.key
+			? 'STRIPE_SECRET_KEY not set: every order is pay at the counter.'
+			: stripe.testMode && !dev
+				? 'Test mode (sk_test_ key): checkout works but no card is really charged. Switch to the live key before taking real orders.'
+				: undefined,
+	},
+	{
+		label: 'Stripe webhook',
+		state: stripe.webhook ? 'on' : stripe.key ? 'warn' : 'off',
+		note: stripe.webhook
+			? undefined
+			: 'STRIPE_WEBHOOK_SECRET not set: abandoned card orders never cancel (their codes and points stay held), and refunds made in the Stripe dashboard aren’t recorded here.',
+	},
+	{
+		label: 'Email (Resend)',
+		state: !mail.key ? (dev ? 'warn' : 'off') : mail.ownSender ? 'on' : 'warn',
+		note: !mail.key
+			? dev
+				? 'No RESEND_API_KEY: emails print in the terminal.'
+				: 'RESEND_API_KEY not set: no receipts, “ready” emails, password resets or newsletters.'
+			: mail.ownSender
+				? undefined
+				: 'EMAIL_FROM isn’t on your own domain: Resend’s test sender only reaches your own inbox.',
+	},
+	{ label: 'Photo uploads (Blob)', state: getStorage() ? 'on' : 'off', note: getStorage() ? undefined : 'BLOB_READ_WRITE_TOKEN not set.' },
+	{ label: 'Website rebuilds', state: deployConfigured() ? 'on' : 'off', note: deployConfigured() ? undefined : 'WEBSITE_DEPLOY_HOOK_URL not set: menu changes won’t reach the website.' },
 ];
+const STATE_PILL: Record<CheckState, [string, string]> = { on: ['pill--ok', 'On'], warn: ['pill--warn', 'Check'], off: ['pill--line', 'Not set'] };
 ---
 
 <Admin title="Settings" eyebrow="Ordering & connections" flash={flash}>
 	<div class="settings" id="settings" data-region>
 		<form method="post" data-enhance class="card stack">
+			<input type="hidden" name="form" value="ordering" />
 			<h2>Ordering</h2>
 			<label class="row"><input class="switch" type="checkbox" name="enabled" checked={ordering.enabled} /><span><strong>Taking orders</strong><small>Off pauses all customer ordering. Staff can still key in orders.</small></span></label>
 			<label class="row"><input class="switch" type="checkbox" name="tableEnabled" checked={ordering.tableEnabled} /><span><strong>Table QR ordering</strong><small>Customers order from their table.</small></span></label>
 			<label class="row"><input class="switch" type="checkbox" name="pickupEnabled" checked={ordering.pickupEnabled} /><span><strong>Pickup ordering</strong><small>Order ahead online, paid by card.</small></span></label>
 			<label class="field"><span>Quoted pickup time (minutes)</span><input type="number" name="pickupMinutes" value={ordering.pickupMinutes} min="5" max="120" /></label>
 			<label class="field"><span>Message while paused</span><input name="pausedMessage" value={ordering.pausedMessage} maxlength="140" placeholder="e.g. Kitchen’s closed. Back tomorrow at 7am." /></label>
+			<label class="row"><input class="switch" type="checkbox" name="tipsEnabled" checked={ordering.tipsEnabled} /><span><strong>Ask for a tip</strong><small>When paying by card. “No tip” is always picked to start with. Tips aren’t counted in sales or points.</small></span></label>
+			<label class="field"><span>Tip choices (%)</span><input name="tipPercents" value={ordering.tipPercents.join(', ')} maxlength="40" inputmode="numeric" placeholder="5, 10, 15" /></label>
 			<button class="btn" type="submit">Save <Icon name="check" /></button>
+		</form>
+
+		<form method="post" data-enhance class="card stack hours">
+			<input type="hidden" name="form" value="hours" />
+			<div class="spread">
+				<h2>Opening hours</h2>
+				{hours.enabled && <span class:list={['pill', now.open ? 'pill--ok' : 'pill--line']}>{now.open ? `Open for orders · last orders ${now.lastOrder}` : `Closed${now.reopens ? ` · opens ${now.reopens}` : ''}`}</span>}
+			</div>
+			<label class="row"><input class="switch" type="checkbox" name="hoursEnabled" checked={hours.enabled} /><span><strong>Only take orders while we’re open</strong><small>Outside these hours customers can see the menu but not order. Staff can still key in orders.</small></span></label>
+			<div class="hours__week" role="group" aria-label="Weekly hours">
+				{
+					DAY_NAMES.map((name, i) => (
+						<div class="hours__day">
+							<label class="hours__name">
+								<input type="checkbox" name={`on-${i}`} checked={!hours.week[i].closed} />
+								<span>{name}</span>
+							</label>
+							<input type="time" name={`open-${i}`} value={hours.week[i].open} aria-label={`${name} opens`} step="300" />
+							<span class="muted" aria-hidden="true">to</span>
+							<input type="time" name={`close-${i}`} value={hours.week[i].close} aria-label={`${name} closes`} step="300" />
+						</div>
+					))
+				}
+			</div>
+			<label class="field"><span>Last orders (minutes before closing)</span><input type="number" name="lastOrderMinutes" value={hours.lastOrderMinutes} min="0" max="120" /></label>
+			<div class="field">
+				<span>Closed days</span>
+				{
+					hours.closedDates.filter((d) => d >= serviceDate()).length > 0 ? (
+						<ul class="hours__dates">
+							{hours.closedDates
+								.filter((d) => d >= serviceDate())
+								.map((d) => (
+									<li class="pill pill--line">
+										{dayLabel(d)}
+										<button type="submit" form="closed-day" name="removeDate" value={d} class="hours__remove" aria-label={`Open again on ${dayLabel(d)}`}>
+											<Icon name="close" />
+										</button>
+									</li>
+								))}
+						</ul>
+					) : (
+						<small>None coming up. Add public holidays and days off here.</small>
+					)
+				}
+				<div class="hours__add">
+					<input type="date" name="addDate" min={serviceDate()} aria-label="Add a closed day" />
+					<button class="btn btn--sm btn--ghost" type="submit">Add</button>
+				</div>
+			</div>
+			<p class="small muted">Times are Melbourne time. Changing hours here doesn’t change the website; update both.</p>
+			<button class="btn" type="submit">Save hours <Icon name="check" /></button>
+		</form>
+		<form method="post" data-enhance id="closed-day" hidden>
+			<input type="hidden" name="form" value="closed-day" />
 		</form>
 
 		<section class="card stack">
@@ -56,8 +203,8 @@ const checks = [
 				{
 					checks.map((c) => (
 						<li>
-							<span class:list={['pill', c.ok ? 'pill--ok' : 'pill--warn']}>{c.ok ? 'On' : 'Not set'}</span>
-							<span><strong>{c.label}</strong>{!c.ok && <small class="num">{c.hint}</small>}</span>
+							<span class:list={['pill', STATE_PILL[c.state][0]]}>{STATE_PILL[c.state][1]}</span>
+							<span><strong>{c.label}</strong>{c.note && <small>{c.note}</small>}</span>
 						</li>
 					))
 				}
@@ -95,6 +242,91 @@ const checks = [
 		font-size: 0.84rem;
 	}
 
+	.hours {
+		grid-column: 1;
+	}
+
+	.hours__week {
+		display: grid;
+		gap: 8px;
+	}
+
+	.hours__day {
+		display: grid;
+		grid-template-columns: minmax(8.5rem, 1fr) auto auto auto;
+		align-items: center;
+		gap: 10px;
+	}
+
+	.hours__name {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.hours__name input {
+		width: 18px;
+		height: 18px;
+		margin: 0;
+		accent-color: var(--ink);
+	}
+
+	.hours__day:has(.hours__name input:not(:checked)) input[type='time'] {
+		opacity: 0.4;
+	}
+
+	.hours__day input[type='time'],
+	.hours__add input {
+		min-height: 42px;
+		padding: 8px 10px;
+		border: 0;
+		border-radius: var(--r-sm);
+		background: var(--field);
+		box-shadow: inset 0 0 0 1px var(--line);
+		color: var(--ink);
+		font: inherit;
+	}
+
+	.hours__dates {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		padding: 0;
+		margin: 0;
+		list-style: none;
+	}
+
+	.hours__dates li {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+	}
+
+	.hours__remove {
+		display: inline-grid;
+		place-items: center;
+		width: 22px;
+		height: 22px;
+		padding: 0;
+		border: 0;
+		border-radius: 50%;
+		background: transparent;
+		color: inherit;
+		cursor: pointer;
+	}
+
+	.hours__remove:hover {
+		background: var(--line);
+	}
+
+	.hours__add {
+		display: flex;
+		gap: 8px;
+		align-items: center;
+	}
+
 	.checks {
 		display: grid;
 		gap: 12px;
@@ -109,6 +341,13 @@ const checks = [
 	@media (max-width: 900px) {
 		.settings {
 			grid-template-columns: 1fr;
+		}
+	}
+
+	@media (max-width: 520px) {
+		.hours__day {
+			grid-template-columns: 1fr auto auto auto;
+			gap: 6px;
 		}
 	}
 </style>

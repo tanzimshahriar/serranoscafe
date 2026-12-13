@@ -9,6 +9,7 @@
  */
 import { sql } from 'drizzle-orm';
 import { check, index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import type { ChosenOption, OptionGroup } from './options.ts';
 
 const id = () =>
 	text('id')
@@ -145,6 +146,10 @@ export const menuItems = sqliteTable(
 		published: bool('published').notNull().default(true),
 		/** In stock today. Unavailable items stay listed but cannot be ordered ("sold out"). */
 		available: bool('available').notNull().default(true),
+		/** Choices like milk or size, with any extra cost (src/options.ts). */
+		options: text('options', { mode: 'json' }).$type<OptionGroup[]>().notNull().default(sql`'[]'`),
+		/** Offered in the cart as "Add something?" (drinks, sides). */
+		suggest: bool('suggest').notNull().default(false),
 		sortOrder: integer('sort_order').notNull().default(0),
 		createdAt: createdAt(),
 		updatedAt: updatedAt(),
@@ -224,6 +229,9 @@ export const orders = sqliteTable(
 		discountLabel: text('discount_label'),
 		offerId: text('offer_id').references(() => offers.id, { onDelete: 'set null' }),
 		rewardId: text('reward_id').references(() => rewards.id, { onDelete: 'set null' }),
+		/** Added by the customer when paying by card. Not part of sales, and earns no points. */
+		tipCents: integer('tip_cents').notNull().default(0),
+		/** `subtotal - discount + tip`: what the customer pays. */
 		totalCents: integer('total_cents').notNull(),
 		stripeSessionId: text('stripe_session_id').unique(),
 		stripePaymentIntentId: text('stripe_payment_intent_id'),
@@ -256,6 +264,8 @@ export const orderItems = sqliteTable(
 		unitPriceCents: integer('unit_price_cents').notNull(),
 		quantity: integer('quantity').notNull(),
 		note: text('note'),
+		/** The options picked, as ordered. `unitPriceCents` already includes their cost. */
+		options: text('options', { mode: 'json' }).$type<ChosenOption[]>(),
 		lineTotalCents: integer('line_total_cents').notNull(),
 	},
 	(t) => [index('order_items_order_idx').on(t.orderId)],

@@ -9,6 +9,7 @@
  * spreadsheet formula injection. Every export is recorded in the audit log.
  */
 import type { APIRoute } from 'astro';
+import { optionsLabel } from '@serranos/db/options';
 import { and, asc, eq, gte, lte, sql } from 'drizzle-orm';
 import { orderItems, orders } from '@serranos/db/schema';
 import { getDb } from '../../../lib/db';
@@ -57,7 +58,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
 		const itemCount = new Map(counts.map((c) => [c.id, Number(c.qty)]));
 		count = rows.length;
 		csv = toCsv(
-			['date', 'number', 'placed', 'type', 'table', 'source', 'status', 'payment_status', 'payment_method', 'customer_name', 'customer_phone', 'customer_email', 'items', 'subtotal', 'discount', 'discount_for', 'total', 'paid_at', 'completed_at', 'notes', 'order_id'],
+			['date', 'number', 'placed', 'type', 'table', 'source', 'status', 'payment_status', 'payment_method', 'customer_name', 'customer_phone', 'customer_email', 'items', 'subtotal', 'discount', 'discount_for', 'tip', 'total', 'paid_at', 'completed_at', 'notes', 'order_id'],
 			rows.map((o) => [
 				o.serviceDate,
 				o.number,
@@ -75,6 +76,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
 				dollars(o.subtotalCents),
 				dollars(o.discountCents),
 				o.discountLabel,
+				dollars(o.tipCents),
 				dollars(o.totalCents),
 				local(o.paidAt),
 				local(o.completedAt),
@@ -99,6 +101,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
 				unit: orderItems.unitPriceCents,
 				line: orderItems.lineTotalCents,
 				note: orderItems.note,
+				options: orderItems.options,
 			})
 			.from(orderItems)
 			.innerJoin(orders, eq(orderItems.orderId, orders.id))
@@ -107,7 +110,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
 			.limit(MAX_ROWS);
 		count = rows.length;
 		csv = toCsv(
-			['date', 'order_number', 'placed', 'type', 'table', 'order_status', 'payment_status', 'item', 'quantity', 'unit_price', 'line_total', 'note', 'menu_item_id', 'order_id'],
+			['date', 'order_number', 'placed', 'type', 'table', 'order_status', 'payment_status', 'item', 'options', 'quantity', 'unit_price', 'line_total', 'note', 'menu_item_id', 'order_id'],
 			rows.map((r) => [
 				r.date,
 				r.number,
@@ -117,6 +120,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
 				r.status,
 				r.paymentStatus,
 				r.item,
+				optionsLabel(r.options),
 				r.qty,
 				dollars(r.unit),
 				dollars(r.line),

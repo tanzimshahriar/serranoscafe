@@ -5,7 +5,8 @@ import Admin from '../../../../layouts/Admin.astro';
 import DishPhoto from '../../../../components/DishPhoto.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import { categories, menuItems, TAGS, type MenuItem, type Tag } from '@serranos/db/schema';
-import { formatCents, parseDollars } from '@serranos/db/money';
+import { formatCents, formatMoney, parseDollars } from '@serranos/db/money';
+import { formatOptionsText, parseOptionsText } from '@serranos/db/options';
 import { photos } from '@serranos/brand/photos';
 import { getDb } from '../../../../lib/db';
 import { isAdmin } from '../../../../lib/auth';
@@ -24,8 +25,8 @@ if (!isNew && !item) return new Response('Item not found', { status: 404 });
 
 let flash: Flash | null = readFlash(Astro.url);
 /** What the form shows: the saved item, or what was just submitted if it failed validation. */
-let values: Partial<MenuItem> & { price?: string } = item
-	? { ...item, price: formatCents(item.priceCents) }
+let values: Partial<MenuItem> & { price?: string; optionsText?: string } = item
+	? { ...item, price: formatCents(item.priceCents), optionsText: formatOptionsText(item.options) }
 	: { categoryId: Astro.url.searchParams.get('section') ?? undefined, tags: [], published: true, available: true, sortOrder: 0 };
 
 const FOCUS = [
@@ -63,9 +64,12 @@ if (Astro.request.method === 'POST') {
 		sortOrder: int(fd, 'sortOrder', 0, 100_000, 0),
 		published: bool(fd, 'published'),
 		available: bool(fd, 'available'),
+		suggest: bool(fd, 'suggest'),
 		imageFocus: FOCUS.some(([v]) => v === focus) ? focus || null : null,
 	};
-	values = { ...values, ...input, price: priceInput };
+	const optionsText = str(fd, 'options', 3000);
+	const parsedOptions = parseOptionsText(optionsText);
+	values = { ...values, ...input, price: priceInput, optionsText };
 
 	const file = fd.get('image');
 	const upload = file instanceof File && file.size > 0 ? file : null;
@@ -74,6 +78,7 @@ if (Astro.request.method === 'POST') {
 	if (!input.name) flash = fail('Give the item a name.');
 	else if (!cat) flash = fail('Choose a section.');
 	else if (priceCents === null || priceCents <= 0) flash = fail('Enter a price like 29 or 4.50.');
+	else if (!parsedOptions.ok) flash = fail(`Options: ${parsedOptions.error}`);
 	else if (upload && upload.size > MAX_IMAGE_BYTES) flash = fail('That photo is over 4 MB. Try a smaller one.');
 	else {
 		let image: { imageUrl: string | null; imageKey: string | null } | undefined;
@@ -93,7 +98,7 @@ if (Astro.request.method === 'POST') {
 		}
 
 		if (!flash) {
-			const data = { ...input, priceCents: priceCents!, ...(image ?? {}) };
+			const data = { ...input, priceCents: priceCents!, options: parsedOptions.ok ? parsedOptions.groups : [], ...(image ?? {}) };
 			if (item) {
 				[item] = await db.update(menuItems).set(data).where(eq(menuItems.id, item.id)).returning();
 			} else {
@@ -105,7 +110,7 @@ if (Astro.request.method === 'POST') {
 			const deploy = await rebuildWebsite(user, `${isNew ? 'Added' : 'Updated'} ${item.name}`);
 			const res = afterPost(Astro, ok(`${item.name} saved.${deploy.ok ? ' Website rebuilding.' : ''}`), isNew ? '/admin/menu' : undefined);
 			if (res) return res;
-			values = { ...item, price: formatCents(item.priceCents) };
+			values = { ...item, price: formatCents(item.priceCents), optionsText: formatOptionsText(item.options) };
 			flash = ok(`${item.name} saved.${deploy.ok ? ' Website rebuilding.' : ''}`);
 		}
 	}
@@ -173,7 +178,30 @@ const hasPhoto = Boolean(preview.imageUrl || (preview.photoKey && preview.photoK
 			<div class="cluster" style="--gap:24px">
 				<label class="check"><input type="checkbox" name="published" checked={values.published} /> Show on the menu</label>
 				<label class="check"><input type="checkbox" name="available" checked={values.available} /> In stock</label>
+				<label class="check"><input type="checkbox" name="suggest" checked={values.suggest} /> Suggest in the cart <small class="muted">(“Add a drink?”)</small></label>
 			</div>
+		</div>
+
+		<div class="card stack options">
+			<div class="spread">
+				<h2>Options</h2>
+				<small class="muted">Optional. One line per choice customers make.</small>
+			</div>
+			<label class="field">
+				<span class="sr-only">Options</span>
+				<textarea name="options" rows="4" maxlength="3000" spellcheck="false" data-options-input placeholder={'Milk: Full cream, Skim, Oat +0.80, Almond +0.80\nSize: Regular, Large +1\nExtras (any): Extra shot +0.50, Vanilla syrup +0.60'}>{values.optionsText ?? ''}</textarea>
+			</label>
+			<details class="small options__help">
+				<summary>How to write options</summary>
+				<ul>
+					<li><code>Milk: Full cream, Oat +0.80</code> customers pick one. The first is picked to start with.</li>
+					<li><code>Extras (any): Extra shot +0.50</code> customers pick any, or none.</li>
+					<li><code>Sauces (up to 2): BBQ, Aioli</code> a limit on how many.</li>
+					<li><code>+0.80</code> adds 80¢ to the price. Add <code>(sold out)</code> after a choice to pause it, like <code>Oat +0.80 (sold out)</code>.</li>
+				</ul>
+			</details>
+			<div class="options__preview" data-options-preview aria-live="polite"></div>
+			<p class="small muted">Base price {values.price ? formatMoney(parseDollars(values.price) ?? 0) : '—'}; extras are added on top. Renaming a choice means past “Order again” picks of it fall back to the default.</p>
 		</div>
 
 		<aside class="card stack">
@@ -216,6 +244,44 @@ const hasPhoto = Boolean(preview.imageUrl || (preview.photoKey && preview.photoK
 </Admin>
 
 <script>
+	import { parseOptionsText } from '@serranos/db/options';
+	import { formatMoney } from '@serranos/db/money';
+
+	/** Live preview of the options as customers will see them, or what's wrong with the text. */
+	function previewOptions() {
+		const input = document.querySelector<HTMLTextAreaElement>('[data-options-input]');
+		const out = document.querySelector<HTMLElement>('[data-options-preview]');
+		if (!input || !out) return;
+		out.replaceChildren();
+		if (!input.value.trim()) return;
+		const parsed = parseOptionsText(input.value);
+		if (!parsed.ok) {
+			out.append(Object.assign(document.createElement('p'), { className: 'notice notice--error small', textContent: parsed.error }));
+			return;
+		}
+		for (const g of parsed.groups) {
+			const box = document.createElement('div');
+			box.className = 'options__group';
+			const how = g.pick === 'one' ? 'Pick one' : g.max ? `Up to ${g.max}` : 'Any';
+			box.append(Object.assign(document.createElement('strong'), { textContent: `${g.name} · ${how}` }));
+			const list = document.createElement('span');
+			list.className = 'cluster';
+			for (const [i, c] of g.choices.entries()) {
+				const pill = document.createElement('span');
+				pill.className = `pill ${c.soldOut ? 'pill--line options__off' : g.pick === 'one' && i === g.choices.findIndex((x) => !x.soldOut) ? 'pill--ink' : 'pill--line'}`;
+				pill.textContent = `${c.name}${c.priceCents ? ` +${formatMoney(c.priceCents)}` : ''}${c.soldOut ? ' · sold out' : ''}`;
+				list.append(pill);
+			}
+			box.append(list);
+			out.append(box);
+		}
+	}
+	document.addEventListener('input', (e) => {
+		if ((e.target as Element).matches('[data-options-input]')) previewOptions();
+	});
+	document.addEventListener('app:swapped', previewOptions);
+	previewOptions();
+
 	/**
 	 * Shrinks photos in the browser before upload: longest side 1600px, WebP. A 6 MB phone photo
 	 * becomes ~250 KB, uploads fast on café Wi-Fi, and stays under the server's body limit.
@@ -251,6 +317,41 @@ const hasPhoto = Boolean(preview.imageUrl || (preview.photoKey && preview.photoK
 </script>
 
 <style>
+	.options {
+		grid-column: 1;
+	}
+
+	.options textarea {
+		font-family: ui-monospace, Menlo, Consolas, monospace;
+		font-size: 0.9rem;
+	}
+
+	.options__help ul {
+		display: grid;
+		gap: 6px;
+		margin: 8px 0 0;
+		padding-left: 18px;
+	}
+
+	.options__preview {
+		display: grid;
+		gap: 10px;
+	}
+
+	.options__preview:empty {
+		display: none;
+	}
+
+	.options__preview :global(.options__group) {
+		display: grid;
+		gap: 6px;
+	}
+
+	.options__preview :global(.options__off) {
+		text-decoration: line-through;
+		opacity: 0.6;
+	}
+
 	.editor {
 		display: grid;
 		grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr);
@@ -315,9 +416,21 @@ const hasPhoto = Boolean(preview.imageUrl || (preview.photoKey && preview.photoK
 		margin-right: auto;
 	}
 
+	/* The photo sits beside both the details and the options. */
+	.editor > aside {
+		grid-column: 2;
+		grid-row: 1 / span 2;
+	}
+
 	@media (max-width: 900px) {
 		.editor {
 			grid-template-columns: 1fr;
+		}
+
+		.editor > aside,
+		.options {
+			grid-column: auto;
+			grid-row: auto;
 		}
 	}
 </style>

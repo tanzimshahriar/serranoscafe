@@ -3,6 +3,7 @@
  * renders. Every value interpolated into HTML goes through `esc`.
  */
 import { formatMoney } from '@serranos/db/money';
+import { optionsLabel, type ChosenOption } from '@serranos/db/options';
 
 const C = {
 	paper: '#f3ede3',
@@ -120,9 +121,10 @@ export function orderEmail(opts: {
 	number: number;
 	type: 'dine_in' | 'pickup';
 	tableLabel?: string | null;
-	items: { name: string; quantity: number; lineTotalCents: number }[];
+	items: { name: string; quantity: number; lineTotalCents: number; options?: ChosenOption[] | null }[];
 	discountCents?: number;
 	discountLabel?: string | null;
+	tipCents?: number;
 	totalCents: number;
 	paid: boolean;
 	pickupMinutes: number;
@@ -135,7 +137,7 @@ export function orderEmail(opts: {
 	const rows = opts.items
 		.map(
 			(i) =>
-				`<tr><td style="padding:8px 0;border-bottom:1px solid ${C.line};font:15px/1.4 ${sans};color:${C.ink}">${i.quantity} × ${esc(i.name)}</td>` +
+				`<tr><td style="padding:8px 0;border-bottom:1px solid ${C.line};font:15px/1.4 ${sans};color:${C.ink}">${i.quantity} × ${esc(i.name)}${i.options?.length ? `<br><span style="font-size:13px;color:${C.muted}">${esc(optionsLabel(i.options))}</span>` : ''}</td>` +
 				`<td align="right" style="padding:8px 0;border-bottom:1px solid ${C.line};font:15px/1.4 ${mono};color:${C.ink}">${formatMoney(i.lineTotalCents)}</td></tr>`,
 		)
 		.join('');
@@ -143,7 +145,12 @@ export function orderEmail(opts: {
 		? `<tr><td style="padding:8px 0;border-bottom:1px solid ${C.line};font:15px/1.4 ${sans};color:${C.ink}">${esc(opts.discountLabel ?? 'Discount')}</td>` +
 			`<td align="right" style="padding:8px 0;border-bottom:1px solid ${C.line};font:15px/1.4 ${mono};color:${C.ink}">−${formatMoney(opts.discountCents)}</td></tr>`
 		: '';
+	const tip = opts.tipCents
+		? `<tr><td style="padding:8px 0;border-bottom:1px solid ${C.line};font:15px/1.4 ${sans};color:${C.ink}">Tip for the team</td>` +
+			`<td align="right" style="padding:8px 0;border-bottom:1px solid ${C.line};font:15px/1.4 ${mono};color:${C.ink}">${formatMoney(opts.tipCents)}</td></tr>`
+		: '';
 	const discountText = opts.discountCents ? `\n${opts.discountLabel ?? 'Discount'}  -${formatMoney(opts.discountCents)}` : '';
+	const tipText = opts.tipCents ? `\nTip for the team  ${formatMoney(opts.tipCents)}` : '';
 	return {
 		subject: `Order #${opts.number} is in. Thanks!`,
 		html: layout({
@@ -152,10 +159,26 @@ export function orderEmail(opts: {
 				`<p style="margin:0 0 6px;font:12px/1 ${mono};letter-spacing:.08em;text-transform:uppercase;color:${C.timberText}">Order #${opts.number}</p>` +
 				h('We’ve got it.') +
 				p(where) +
-				`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:8px 0 18px">${rows}${discount}` +
+				`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:8px 0 18px">${rows}${discount}${tip}` +
 				`<tr><td style="padding:12px 0;font:600 16px/1 ${sans}">Total ${opts.paid ? '(paid)' : '(pay at the counter)'}</td><td align="right" style="padding:12px 0;font:600 16px/1 ${mono}">${formatMoney(opts.totalCents)}</td></tr></table>` +
 				button(opts.url, 'Track your order'),
 		}),
-		text: `Order #${opts.number}. ${where.replace(/’/g, "'")}\n\n${opts.items.map((i) => `${i.quantity} x ${i.name}  ${formatMoney(i.lineTotalCents)}`).join('\n')}${discountText}\nTotal ${formatMoney(opts.totalCents)} ${opts.paid ? '(paid)' : '(pay at the counter)'}\n\nTrack it: ${opts.url}`,
+		text: `Order #${opts.number}. ${where.replace(/’/g, "'")}\n\n${opts.items.map((i) => `${i.quantity} x ${i.name}${i.options?.length ? ` (${optionsLabel(i.options)})` : ''}  ${formatMoney(i.lineTotalCents)}`).join('\n')}${discountText}${tipText}\nTotal ${formatMoney(opts.totalCents)} ${opts.paid ? '(paid)' : '(pay at the counter)'}\n\nTrack it: ${opts.url}`,
+	};
+}
+
+/** Sent when the kitchen marks a pickup order ready: the customer's page doesn't update by itself. */
+export function orderReadyEmail(opts: { number: number; name: string; url: string }) {
+	return {
+		subject: `Order #${opts.number} is ready to collect`,
+		html: layout({
+			preheader: 'Come grab it from the counter.',
+			body:
+				`<p style="margin:0 0 6px;font:12px/1 ${mono};letter-spacing:.08em;text-transform:uppercase;color:${C.timberText}">Order #${opts.number}</p>` +
+				h('Ready for you.') +
+				p(`Hi ${esc(opts.name)}, your order is waiting at the counter. Give us your name and order number <strong>#${opts.number}</strong>.`) +
+				button(opts.url, 'See your order'),
+		}),
+		text: `Hi ${opts.name}, order #${opts.number} is ready at the counter. Give us your name and order number.\n\n${opts.url}`,
 	};
 }

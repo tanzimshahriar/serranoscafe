@@ -5,13 +5,15 @@
  */
 import Shop from '../../layouts/Shop.astro';
 import Flash from '../../components/Flash.astro';
+import AgainButton from '../../components/AgainButton.astro';
 import Icon from '@serranos/brand/Icon.astro';
 import { formatMoney } from '@serranos/db/money';
+import { optionsLabel } from '@serranos/db/options';
 import { getOrder, markPaidFromStripe, startCheckout, STATUS_LABEL } from '../../lib/orders';
 import { getStripe, stripeConfigured } from '../../lib/stripe';
-import { getSetting } from '../../lib/settings';
+import { getSetting, pickupEstimate } from '../../lib/settings';
 import { fail, readFlash, type Flash as FlashT } from '../../lib/http';
-import { clock } from '../../lib/time';
+import { clock, serviceDate } from '../../lib/time';
 import { getDb } from '../../lib/db';
 import { diningTables } from '@serranos/db/schema';
 import { eq } from 'drizzle-orm';
@@ -59,6 +61,8 @@ const [ordering, tableRow] = await Promise.all([
 		: Promise.resolve([]),
 ]);
 const menuHref = tableRow[0]?.active ? `/t/${tableRow[0].token}` : '/';
+// Ordering again later than today starts from the normal menu, not the table it was eaten at.
+const againHref = found?.order.serviceDate === serviceDate() ? menuHref : '/';
 const steps = ['received', 'preparing', 'ready', 'completed'] as const;
 const order = found?.order;
 const stepIndex = order ? steps.indexOf(order.status as (typeof steps)[number]) : -1;
@@ -90,7 +94,7 @@ const detail = !order
 			: order.type === 'pickup'
 				? order.status === 'ready'
 					? 'Come grab it from the counter. Give them your name and order number.'
-					: `It’ll be ready at the counter in about ${ordering.pickupMinutes} minutes.`
+					: `It’ll be ready at the counter in about ${pickupEstimate(ordering)} minutes.`
 				: `We’ll bring it to table ${order.tableLabel}.`;
 ---
 
@@ -153,6 +157,17 @@ const detail = !order
 					</ol>
 				) : null}
 
+				{order.type === 'pickup' && ['received', 'preparing'].includes(order.status) && (
+					<p class="small muted track__heads-up">
+						<Icon name="clock" />
+						{order.customerEmail ? (
+							<span>We’ll email <strong>{order.customerEmail}</strong> the moment it’s ready.</span>
+						) : (
+							<span>This page doesn’t update by itself: tap Refresh to check on it.</span>
+						)}
+					</p>
+				)}
+
 				<div class="card stack track__receipt">
 					<div class="spread">
 						<h2>Your order</h2>
@@ -166,6 +181,7 @@ const detail = !order
 								<span class="num receipt__qty">{item.quantity}×</span>
 								<span>
 									{item.name}
+									{item.options?.length ? <span class="receipt__note">{optionsLabel(item.options)}</span> : null}
 									{item.note && <span class="receipt__note">{item.note}</span>}
 								</span>
 								<span class="num">{formatMoney(item.lineTotalCents)}</span>
@@ -179,6 +195,12 @@ const detail = !order
 							<span class="num">−{formatMoney(order.discountCents)}</span>
 						</div>
 					)}
+					{order.tipCents > 0 && (
+						<div class="spread small muted">
+							<span>Tip for the team</span>
+							<span class="num">{formatMoney(order.tipCents)}</span>
+						</div>
+					)}
 					<div class="spread receipt__total">
 						<span>Total</span>
 						<span class="num">{formatMoney(order.totalCents)}</span>
@@ -186,6 +208,7 @@ const detail = !order
 				</div>
 
 				<div class="cluster">
+					{order.status !== 'pending_payment' && <AgainButton number={order.number} items={found.items} to={againHref} />}
 					<a class="btn btn--sm btn--ghost" href={menuHref}>Order something else</a>
 					<span class="small muted">Saved on this device: find it any time under <a class="link" href="/orders">Your orders</a>.</span>
 				</div>
@@ -234,6 +257,12 @@ const detail = !order
 		height: 84%;
 		background: var(--timber);
 		transform: rotate(var(--slash));
+	}
+
+	.track__heads-up {
+		display: flex;
+		align-items: center;
+		gap: 8px;
 	}
 
 	.track__title {
